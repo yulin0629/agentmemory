@@ -170,8 +170,58 @@ export async function findObservationInSessionFamily(
       }
     }
 
-    return inRoot ? { sessionId: rootSessionId, observation: inRoot } : null;
+    if (inRoot) return { sessionId: rootSessionId, observation: inRoot };
+
+    // debt: ceiling: ~20 segments per session (~30k obs), upgrade: cap scan or persist failed obs-index writes to a repair queue
+    const maxIndex = parseSegmentIndex(activeSegmentId, rootSessionId);
+    if (activeSegmentId !== rootSessionId && maxIndex > 2) {
+      const intermediateIds: string[] = [];
+      for (let i = maxIndex - 1; i >= 2; i--) {
+        const candidate = `${rootSessionId}${SEGMENT_SEPARATOR}${i}`;
+        if (candidate !== indexedSid) intermediateIds.push(candidate);
+      }
+      const matches = await Promise.all(
+        intermediateIds.map(async (segId) => {
+          const found = await kv.get<CompressedObservation>(KV.observations(segId), obsId);
+          if (!found) return null;
+          const segSession = await kv.get<Session>(KV.sessions, segId);
+          return segSession?.parentSessionId === rootSessionId
+            ? { sessionId: segId, observation: found }
+            : null;
+        }),
+      );
+      const match = matches.find((entry) => entry !== null);
+      if (match) return match;
+    }
+
+    return null;
   });
+}
+
+export async function reconcileActiveSegmentAfterChildDelete(
+  kv: StateKV,
+  parentSessionId: string,
+  deletedSegmentId: string,
+): Promise<void> {
+  const parent = await kv.get<Session>(KV.sessions, parentSessionId);
+  if (!parent || parent.activeSegmentId !== deletedSegmentId) return;
+
+  const deletedIndex = parseSegmentIndex(deletedSegmentId, parentSessionId);
+  let fallbackSegmentId: string | null = null;
+  for (let i = deletedIndex - 1; i >= 2; i--) {
+    const candidateId = `${parentSessionId}${SEGMENT_SEPARATOR}${i}`;
+    const candidate = await kv.get<Session>(KV.sessions, candidateId);
+    if (candidate?.parentSessionId === parentSessionId) {
+      fallbackSegmentId = candidateId;
+      break;
+    }
+  }
+
+  await kv.update(KV.sessions, parentSessionId, [
+    fallbackSegmentId
+      ? { type: "set", path: "activeSegmentId", value: fallbackSegmentId }
+      : { type: "remove", path: "activeSegmentId" },
+  ]);
 }
 
 export interface WritableSegmentContext {
@@ -252,7 +302,11 @@ export async function withWritableSegment<T>(
     type AttemptResult =
       | { kind: "written"; value: T }
       | { kind: "cap_reached" }
-      | { kind: "skip"; nextId: string | null }
+      | {
+          kind: "skip";
+          nextId: string | null;
+          rolloverMeta?: { project: string; cwd: string; nowIso: string };
+        }
       | {
           kind: "rollover";
           nextId: string;
@@ -273,34 +327,56 @@ export async function withWritableSegment<T>(
       let existingCount = 0;
       let existing: CompressedObservation[] | undefined;
 
-      if (rollover) {
+      if (rollover || currentSessionId !== rootSessionId) {
+        const resolveSegMeta = () => {
+          if (rollover) return rollover;
+          const meta = hasValidProjectAndCwd(
+            rootSession?.project || payload.project,
+            rootSession?.cwd || payload.cwd,
+          );
+          return meta ? { ...meta, nowIso: new Date().toISOString() } : null;
+        };
         if (existingSession && existingSession.parentSessionId !== rootSessionId) {
-          return { kind: "skip", nextId: nextSegmentId(rootSessionId, currentSessionId) };
+          const segMeta = resolveSegMeta();
+          if (!segMeta) return { kind: "cap_reached" };
+          return {
+            kind: "skip",
+            nextId: nextSegmentId(rootSessionId, currentSessionId),
+            rolloverMeta: segMeta,
+          };
         }
         if (!existingSession) {
           const keys = await listScopeKeys(kv, KV.observations(currentSessionId));
+          const segMeta = resolveSegMeta();
           if (keys.length > 0) {
-            return { kind: "skip", nextId: nextSegmentId(rootSessionId, currentSessionId) };
+            if (!segMeta) return { kind: "cap_reached" };
+            return {
+              kind: "skip",
+              nextId: nextSegmentId(rootSessionId, currentSessionId),
+              rolloverMeta: segMeta,
+            };
           }
-          const inheritedAgentId = rootSession ? rootSession.agentId : getAgentId();
-          const inheritedContextProjectId = rootSession?.contextProjectId ?? contextProjectId;
-          const nextSession: Session = {
-            id: currentSessionId,
-            project: rollover.project,
-            cwd: rollover.cwd,
-            startedAt: rollover.nowIso,
-            updatedAt: rollover.nowIso,
-            status: "active",
-            observationCount: 0,
-            parentSessionId: rootSessionId,
-            ...(inheritedContextProjectId ? { contextProjectId: inheritedContextProjectId } : {}),
-            ...(inheritedAgentId ? { agentId: inheritedAgentId } : {}),
-            ...(rootSession?.tags ? { tags: [...rootSession.tags] } : {}),
-          };
-          await kv.set(KV.sessions, currentSessionId, nextSession);
-          await indexSession(kv, nextSession);
-          existingSession = nextSession;
-          existing = [];
+          if (segMeta) {
+            const inheritedAgentId = rootSession ? rootSession.agentId : getAgentId();
+            const inheritedContextProjectId = rootSession?.contextProjectId ?? contextProjectId;
+            const nextSession: Session = {
+              id: currentSessionId,
+              project: segMeta.project,
+              cwd: segMeta.cwd,
+              startedAt: segMeta.nowIso,
+              updatedAt: segMeta.nowIso,
+              status: "active",
+              observationCount: 0,
+              parentSessionId: rootSessionId,
+              ...(inheritedContextProjectId ? { contextProjectId: inheritedContextProjectId } : {}),
+              ...(inheritedAgentId ? { agentId: inheritedAgentId } : {}),
+              ...(rootSession?.tags ? { tags: [...rootSession.tags] } : {}),
+            };
+            await kv.set(KV.sessions, currentSessionId, nextSession);
+            await indexSession(kv, nextSession);
+            existingSession = nextSession;
+            existing = [];
+          }
         }
       }
 
@@ -386,6 +462,9 @@ export async function withWritableSegment<T>(
     }
     if (attempt.kind === "skip") {
       if (!attempt.nextId) return capReached();
+      if (!rollover && attempt.rolloverMeta) {
+        rollover = attempt.rolloverMeta;
+      }
       currentSessionId = attempt.nextId;
       continue;
     }

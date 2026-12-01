@@ -12,7 +12,7 @@ import { deleteFacetsForTargets } from "./facets.js";
 import { recordAudit } from "./audit.js";
 import { getSearchIndex, getVectorIndex, indexRecords, isMemoryIndexReady, scheduleIndexSave, vectorIndexAddGuarded, vectorIndexRemove, flushIndexSave } from "./search.js";
 import { dropObservationArchive, restoreArchivedSession } from "./observation-archive.js";
-import { expandSessionFamily } from "./session-rollover.js";
+import { expandSessionFamily, reconcileActiveSegmentAfterChildDelete } from "./session-rollover.js";
 import { requestSummaryRefresh } from "./summary-state.js";
 import { getAgentId } from "../config.js";
 import { logger } from "../logger.js";
@@ -473,7 +473,7 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
             }
           });
 
-        await withKeyedLock(`obs:${sessionId}`, async () => {
+        const forgetWithFamily = async () => {
           const root = await kv.get<Session>(KV.sessions, sessionId);
           if (root?.activeSegmentId) {
             const family = await expandSessionFamily(
@@ -487,7 +487,25 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
             }
           }
           await forgetSingleSession(sessionId);
-        });
+        };
+
+        const initialSession = await kv.get<Session>(KV.sessions, sessionId);
+        const parentSessionId =
+          initialSession?.parentSessionId && initialSession.parentSessionId !== sessionId
+            ? initialSession.parentSessionId
+            : null;
+        if (parentSessionId) {
+          await withKeyedLock(`obs:${parentSessionId}`, async () => {
+            await withKeyedLock(`obs:${sessionId}`, forgetWithFamily);
+            if (!(await kv.get<Session>(KV.sessions, sessionId))) {
+              await withKeyedLock(`session:${parentSessionId}`, () =>
+                reconcileActiveSegmentAfterChildDelete(kv, parentSessionId, sessionId),
+              ).catch((err) => recordFailure(`parent-active-segment:${parentSessionId}`, err));
+            }
+          });
+        } else {
+          await withKeyedLock(`obs:${sessionId}`, forgetWithFamily);
+        }
       }
 
       if (deletedObservationIds.length > 0) {

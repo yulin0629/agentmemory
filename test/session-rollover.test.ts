@@ -8,9 +8,14 @@ import { registerContextFunction } from "../src/functions/context.js";
 import { registerSelectiveContextFunctions } from "../src/functions/selective-context.js";
 import { registerRememberFunction } from "../src/functions/remember.js";
 import { expandSessionFamily } from "../src/functions/session-rollover.js";
+import {
+  FINALIZE_DUE_KEY,
+  registerSessionFinalizeFunction,
+  scheduleSessionFinalize,
+} from "../src/functions/session-finalize.js";
 import { DedupMap } from "../src/functions/dedup.js";
 import { KV } from "../src/state/schema.js";
-import { isKeyedLockHeld } from "../src/state/keyed-mutex.js";
+import { afterKeyedLock, isKeyedLockHeld } from "../src/state/keyed-mutex.js";
 import { getSearchIndex } from "../src/functions/search.js";
 import type { CompressedObservation, Session } from "../src/types.js";
 
@@ -824,5 +829,143 @@ describe("server-side session rollover", () => {
       recallHistory: true,
     }) as { status: string; error?: string };
     expect(res).toMatchObject({ status: "unavailable", error: "knowledge_changed" });
+  });
+
+  it("keeps finalize:due scheduled when observe reopens a session concurrently with session-finalize or api::session::end", async () => {
+    const prevIdle = process.env.AGENTMEMORY_FINALIZE_IDLE_MS;
+    process.env.AGENTMEMORY_FINALIZE_IDLE_MS = "60000";
+    try {
+      const { kv, sdk } = setup(10);
+      registerSessionFinalizeFunction(sdk as never, kv as never);
+
+      const t0 = Date.UTC(2026, 10, 27, 0, 0, 0);
+      for (const [sid, mode] of [
+        ["sess-fin-reopen-race", "finalize"],
+        ["sess-end-reopen-race", "end"],
+      ] as const) {
+        await kv.set(KV.sessions, sid, {
+          id: sid,
+          project: "demo",
+          cwd: "/tmp/demo",
+          startedAt: new Date(t0).toISOString(),
+          updatedAt: new Date(t0).toISOString(),
+          status: "active",
+          observationCount: 1,
+        });
+        if (mode === "finalize") {
+          await scheduleSessionFinalize(kv as never, sid, t0 + 60_000);
+        }
+
+        const origUpdate = kv.update.bind(kv);
+        let injectedObserve = false;
+        kv.update = (async (scope: string, key: string, ops: unknown) => {
+          const res = await origUpdate(scope, key, ops as never);
+          if (scope === KV.sessions && key === sid && !injectedObserve) {
+            injectedObserve = true;
+            afterKeyedLock(`obs:${sid}`, async () => {
+              await sdk.trigger("mem::observe", makePayload(sid, 120));
+            });
+          }
+          return res;
+        }) as typeof kv.update;
+
+        if (mode === "finalize") {
+          await sdk.trigger("mem::session-finalize", { now: t0 + 120_000 });
+        } else {
+          await sdk.trigger("api::session::end", { body: { sessionId: sid } });
+        }
+        kv.update = origUpdate;
+
+        expect(injectedObserve).toBe(true);
+        const afterSession = await kv.get<Session>(KV.sessions, sid);
+        const afterDue = await kv.get<Record<string, number>>(KV.config, FINALIZE_DUE_KEY);
+        expect(afterSession?.status).toBe("active");
+        expect(afterDue?.[sid]).toBeTypeOf("number");
+      }
+    } finally {
+      if (prevIdle === undefined) delete process.env.AGENTMEMORY_FINALIZE_IDLE_MS;
+      else process.env.AGENTMEMORY_FINALIZE_IDLE_MS = prevIdle;
+    }
+  });
+
+  it("reconciles root.activeSegmentId when forgetting a child segment and preserves parentSessionId on dangling pointer recovery", async () => {
+    const { kv, sdk } = setup(2);
+    registerRememberFunction(sdk as never, kv as never);
+
+    // Case 1: forgetting seg-3 falls back root.activeSegmentId to seg-2 so seg-2 stays in family
+    const multiId = "sess-forget-seg3";
+    for (let i = 1; i <= 5; i++) {
+      await sdk.trigger("mem::observe", makePayload(multiId, i));
+    }
+    await sdk.trigger("mem::forget", { sessionId: `${multiId}--seg-3` });
+    expect((await kv.get<Session>(KV.sessions, multiId))?.activeSegmentId).toBe(`${multiId}--seg-2`);
+    expect((await expandSessionFamily(kv as never, [multiId])).has(`${multiId}--seg-2`)).toBe(true);
+
+    const r6 = await sdk.trigger("mem::observe", makePayload(multiId, 6)) as { sessionId: string };
+    expect(r6.sessionId).toBe(`${multiId}--seg-3`);
+    expect((await kv.get<Session>(KV.sessions, `${multiId}--seg-3`))?.parentSessionId).toBe(multiId);
+
+    // Case 2: forgetting the only child segment (seg-2) removes activeSegmentId and recreates cleanly with parentSessionId
+    const singleId = "sess-forget-seg2";
+    for (let i = 1; i <= 3; i++) {
+      await sdk.trigger("mem::observe", makePayload(singleId, i));
+    }
+    await sdk.trigger("mem::forget", { sessionId: `${singleId}--seg-2` });
+    expect((await kv.get<Session>(KV.sessions, singleId))?.activeSegmentId).toBeUndefined();
+
+    const r4 = await sdk.trigger("mem::observe", makePayload(singleId, 4)) as { sessionId: string };
+    expect(r4.sessionId).toBe(`${singleId}--seg-2`);
+    expect((await kv.get<Session>(KV.sessions, `${singleId}--seg-2`))?.parentSessionId).toBe(singleId);
+    expect((await expandSessionFamily(kv as never, [singleId])).has(`${singleId}--seg-2`)).toBe(true);
+
+    // Case 3: external deletion leaving a dangling activeSegmentId still recreates seg-2 with parentSessionId
+    await kv.delete(KV.sessions, `${singleId}--seg-2`);
+    for (const obs of await kv.list<CompressedObservation>(KV.observations(`${singleId}--seg-2`))) {
+      await kv.delete(KV.observations(`${singleId}--seg-2`), obs.id);
+    }
+    const r5 = await sdk.trigger("mem::observe", makePayload(singleId, 5)) as { sessionId: string };
+    expect(r5.sessionId).toBe(`${singleId}--seg-2`);
+    expect((await kv.get<Session>(KV.sessions, `${singleId}--seg-2`))?.parentSessionId).toBe(singleId);
+    expect((await expandSessionFamily(kv as never, [singleId])).has(`${singleId}--seg-2`)).toBe(true);
+  });
+
+  it("deduplicates event_id across intermediate segments even when best-effort obsSessionIndex write failed", async () => {
+    const { kv, sdk } = setup(2);
+    const rootId = "sess-dedup-fallback";
+    const eventId = randomUUID();
+
+    await sdk.trigger("mem::observe", makePayload(rootId, 1));
+    await sdk.trigger("mem::observe", makePayload(rootId, 2));
+
+    const origSet = kv.set.bind(kv);
+    const obsIndexPrefix = KV.obsSessionIndex(0).replace(/0$/, "");
+    let failNextObsIndex = true;
+    let faultInjected = false;
+    kv.set = (async (scope: string, key: string, value: unknown) => {
+      if (scope.startsWith(obsIndexPrefix) && failNextObsIndex) {
+        failNextObsIndex = false;
+        faultInjected = true;
+        throw new Error("simulated transient obsSessionIndex write failure");
+      }
+      return origSet(scope, key, value);
+    }) as typeof kv.set;
+
+    const first = await sdk.trigger("mem::observe", makePayload(rootId, 3, { event_id: eventId })) as {
+      sessionId: string;
+    };
+    expect(faultInjected).toBe(true);
+    expect(first.sessionId).toBe(`${rootId}--seg-2`);
+
+    await sdk.trigger("mem::observe", makePayload(rootId, 4));
+    const fifth = await sdk.trigger("mem::observe", makePayload(rootId, 5)) as { sessionId: string };
+    expect(fifth.sessionId).toBe(`${rootId}--seg-3`);
+
+    const retry = await sdk.trigger("mem::observe", makePayload(rootId, 3, { event_id: eventId })) as {
+      sessionId: string;
+      deduplicated?: boolean;
+    };
+    expect(retry.deduplicated).toBe(true);
+    expect(retry.sessionId).toBe(`${rootId}--seg-2`);
+    expect(await kv.list(KV.observations(`${rootId}--seg-3`))).toHaveLength(1);
   });
 });

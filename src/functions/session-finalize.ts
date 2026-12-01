@@ -82,23 +82,26 @@ export function registerSessionFinalizeFunction(sdk: IIIClient, kv: StateKV): vo
           const outcome = await withKeyedLock(`obs:${sessionId}`, async () => {
             const session = await kv.get<Session>(KV.sessions, sessionId);
             if (!session || session.id !== sessionId || session.status !== "active") {
+              await clearSessionFinalize(kv, sessionId);
               return "drop" as const;
             }
             const idleUntil = lastActivityMs(session) + idleMs;
-            if (idleUntil > now) return idleUntil;
+            if (idleUntil > now) {
+              await scheduleSessionFinalize(kv, sessionId, idleUntil);
+              return "rescheduled" as const;
+            }
             await requestSummaryRefresh(kv, sessionId);
             await kv.update(KV.sessions, sessionId, [
               { type: "set", path: "endedAt", value: new Date(now).toISOString() },
               { type: "set", path: "status", value: "completed" },
             ]);
+            await clearSessionFinalize(kv, sessionId);
             return "ended" as const;
           });
-          if (typeof outcome === "number") {
-            await scheduleSessionFinalize(kv, sessionId, outcome);
+          if (outcome === "rescheduled") {
             rescheduled++;
             continue;
           }
-          await clearSessionFinalize(kv, sessionId);
           if (outcome === "drop") {
             dropped++;
             continue;

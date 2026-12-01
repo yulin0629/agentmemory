@@ -1316,7 +1316,7 @@ export function registerApiTriggers(
       }
       const endResult = await runWithRolloverRetry((targetId) =>
         withKeyedLock(`obs:${targetId}`, async () => {
-          return withKeyedLock(`session:${targetId}`, async () => {
+          const result = await withKeyedLock(`session:${targetId}`, async () => {
             const session = await kv.get<Session>(KV.sessions, targetId);
             if (!session || session.id !== targetId) return "not_found" as const;
             if (session.status === "completed") return "already_completed" as const;
@@ -1328,6 +1328,10 @@ export function registerApiTriggers(
             ]);
             return "ended" as const;
           });
+          if (result === "ended") {
+            await clearSessionFinalize(kv, targetId).catch(() => {});
+          }
+          return result;
         }),
       );
       if (endResult !== "ended") {
@@ -1336,7 +1340,6 @@ export function registerApiTriggers(
           body: { success: true, ended: false, reason: endResult },
         };
       }
-      await clearSessionFinalize(kv, sessionId).catch(() => {});
       // Fan out session-stopped lifecycle (non-blocking).
       try {
         void sdk.trigger({
