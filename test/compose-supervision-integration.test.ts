@@ -51,7 +51,7 @@ function prepare(stateRestart: string, appRestart = "{ condition: on-failure, de
       writeFileSync(join(workerDir, "iii.worker.yaml"), `iii: v1\nname: ${name}\nlanguage: rust\nscripts:\n  start: ${quote(bin)}\n`);
     }
   }
-  writeFileSync(compose, `namespace: ${namespace}\nstartup_timeout: 60s\nrequired_default: true\nengine:\n  url: ws://127.0.0.1:${enginePort}\n  workers:\n    configuration:\n      adapter:\n        name: fs\n        config:\n          directory: ${quote(join(data, "config"))}\n    iii-worker-manager:\n      host: 127.0.0.1\n      port: ${enginePort}\ncontainers:\n  state:\n    worker: ${quote(workerSource("state"))}\n${workerBinDir ? "" : `    version: ${COMPOSE_WORKER_VERSIONS.state}\n`}    config_name: state\n    restart: ${stateRestart}\n    config_override:\n      adapter:\n        name: kv\n        config: { store_method: file_based, file_path: ${quote(join(data, "state_store.db"))}, save_interval_ms: 100 }\n  http:\n    worker: ${quote(workerSource("http"))}\n${workerBinDir ? "" : `    version: ${COMPOSE_WORKER_VERSIONS.http}\n`}    config_name: http\n    restart: { condition: on-failure, delay: 500ms, max_delay: 1s, max_attempts: 5, window: 60s }\n    config_override: { host: 127.0.0.1, port: ${http} }\n  agentmemory:\n    worker: ${quote("path://.")}\n    working_dir: ${quote(process.cwd())}\n    start_after: [state, http]\n    startup_timeout: 90s\n    config_name: agentmemory\n    restart: ${appRestart}\n    scripts:\n      run: ${quote(`${process.execPath} ${join(process.cwd(), "dist/index.mjs")}`)}\n    environment:\n      HOME: ${quote(join(root, "home"))}\n      AGENTMEMORY_RUNTIME_DIR: ${quote(join(root, "home", ".agentmemory"))}\n      AGENTMEMORY_DATA_DIR: ${quote(data)}\n      III_ENGINE_PORT: ${quote(String(enginePort))}\n      III_REST_PORT: ${quote(String(rest))}\n      III_VIEWER_PORT: ${quote(String(freePort()))}\n      EMBEDDING_PROVIDER: 'none'\n      LLM_PROVIDER: 'none'\n      III_TELEMETRY_ENABLED: 'false'\n      RUST_LOG: 'error'\n`);
+  writeFileSync(compose, `namespace: ${namespace}\nstartup_timeout: 60s\nrequired_default: true\nengine:\n  url: ws://127.0.0.1:${enginePort}\n  workers:\n    configuration:\n      adapter:\n        name: fs\n        config:\n          directory: ${quote(join(data, "config"))}\n    iii-worker-manager:\n      host: 127.0.0.1\n      port: ${enginePort}\ncontainers:\n  state:\n    worker: ${quote(workerSource("state"))}\n${workerBinDir ? "" : `    version: ${COMPOSE_WORKER_VERSIONS.state}\n`}    config_name: state\n    restart: ${stateRestart}\n    config_override:\n      adapter:\n        name: kv\n        config: { store_method: file_based, file_path: ${quote(join(data, "state_store.db"))}, save_interval_ms: 100 }\n  http:\n    worker: ${quote(workerSource("http"))}\n${workerBinDir ? "" : `    version: ${COMPOSE_WORKER_VERSIONS.http}\n`}    config_name: http\n    restart: { condition: on-failure, delay: 500ms, max_delay: 1s, max_attempts: 5, window: 60s }\n    config_override: { host: 127.0.0.1, port: ${http} }\n  agentmemory:\n    worker: ${quote("path://.")}\n    working_dir: ${quote(process.cwd())}\n    start_after: [state, http]\n    startup_timeout: 90s\n    config_name: agentmemory\n    restart: ${appRestart}\n    scripts:\n      run: ${quote(`${process.execPath} ${join(process.cwd(), "dist/index.mjs")}`)}\n    environment:\n      HOME: ${quote(join(root, "home"))}\n      AGENTMEMORY_RUNTIME_DIR: ${quote(join(root, "home", ".agentmemory"))}\n      AGENTMEMORY_DATA_DIR: ${quote(data)}\n      III_ENGINE_PORT: ${quote(String(enginePort))}\n      III_REST_PORT: ${quote(String(rest))}\n      III_VIEWER_PORT: ${quote(String(freePort()))}\n      AGENTMEMORY_VERBOSE: '1'\n      EMBEDDING_PROVIDER: 'none'\n      LLM_PROVIDER: 'none'\n      III_TELEMETRY_ENABLED: 'false'\n      RUST_LOG: 'error'\n`);
   const result = { root, data, compose, namespace }; return { ...result, rest, http, enginePort };
 }
 function stateFile(project: { data: string; namespace: string }): string | null {
@@ -96,11 +96,22 @@ function nodeWorkerPid(shellPid: number): number {
   if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error(`no node worker under pid ${shellPid}: ${result.stdout}${result.stderr}`);
   return pid;
 }
-// The worker installs its SIGTERM handler at the end of boot. Before that a SIGTERM kills it
-// with status 143, which `on-failure` also restarts and which is not the case under test.
-function catchesSigterm(pid: number): boolean {
-  const mask = /^SigCgt:\s*([0-9a-f]+)/m.exec(readFileSync(`/proc/${pid}/status`, "utf8"))?.[1];
-  return mask !== undefined && (BigInt(`0x${mask}`) & (1n << 14n)) !== 0n;
+// The worker installs its SIGTERM handler at the end of boot, right after this boot line.
+// Before that a SIGTERM kills it with status 143, which `on-failure` also restarts and which
+// is not the case under test. (/proc SigCgt cannot tell: Node always catches SIGTERM itself.)
+const BOOT_DONE = "Session finalize:";
+function workerLog(project: { data: string }): string {
+  const queue = [join(project.data, "compose-state")]; let text = "";
+  while (queue.length) {
+    const dir = queue.pop()!; let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    for (const entry of entries) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) queue.push(path);
+      else if (entry.name === "agentmemory.log") { try { text += readFileSync(path, "utf8"); } catch {} }
+    }
+  }
+  return text;
 }
 function alive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch { return false; }
@@ -177,8 +188,9 @@ describe.skipIf(!engine || process.platform !== "linux" || process.env.AGENTMEMO
       const oldShell = ready.containers.agentmemory.pid;
       const base = `http://127.0.0.1:${project.rest}`;
       const oldNode = nodeWorkerPid(oldShell);
-      for (let i = 0; i < 600 && !catchesSigterm(oldNode); i++) await sleep(100);
-      expect(catchesSigterm(oldNode)).toBe(true);
+      for (let i = 0; i < 600 && !workerLog(project).includes(BOOT_DONE); i++) await sleep(100);
+      expect(workerLog(project)).toContain(BOOT_DONE);
+      await sleep(500);
       expect((await fetch(`${base}/agentmemory/livez`)).status).toBe(200);
       process.kill(oldNode, "SIGTERM");
       const recovered = await waitFor(project, (s) => s.containers?.agentmemory?.status === "ready" && s.containers.agentmemory.pid !== oldShell, 60_000);
