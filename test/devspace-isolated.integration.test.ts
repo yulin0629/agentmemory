@@ -54,7 +54,7 @@ describe.skipIf(!binary)("isolated iii persistence and DevSpace forwarding", () 
       worker = spawn(process.execPath, ["--import", "tsx", resolve("test/fixtures/devspace-worker.ts")], { cwd: process.cwd(), env, stdio: ["ignore", "pipe", "pipe"] });
       worker.stdout!.on("data", (data) => { workerLogs += data; });
       worker.stderr!.on("data", (data) => { workerLogs += data; });
-      await eventually(async () => (await fetch(`${base}/health`)).ok ? true : undefined);
+      await eventually(async () => (await fetch(`${base}/livez`)).ok ? true : undefined);
     };
     const post = async (path: string, data: unknown) => {
       const response = await fetch(`${base}/${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(data), signal: AbortSignal.timeout(10_000) });
@@ -73,7 +73,7 @@ describe.skipIf(!binary)("isolated iii persistence and DevSpace forwarding", () 
       worker = spawn(process.execPath, ["--import", "tsx", resolve("test/fixtures/devspace-worker.ts")], { cwd: process.cwd(), env, stdio: ["ignore", "pipe", "pipe"] });
       worker.stdout!.on("data", (data) => { workerLogs += data; });
       worker.stderr!.on("data", (data) => { workerLogs += data; });
-      await eventually(async () => (await fetch(`${base}/health`)).ok ? true : undefined);
+      await eventually(async () => (await fetch(`${base}/livez`)).ok ? true : undefined);
       expect(await post("observe", payload)).toMatchObject({ deduplicated: true, observationId: first.observationId });
       // The existing iii file adapter acknowledges in memory and flushes every
       // five seconds. Verify disk contents before testing a full engine restart.

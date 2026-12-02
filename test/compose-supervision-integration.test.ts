@@ -4,7 +4,8 @@ import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { III_PINNED_VERSION } from "../src/version.js";
-import { COMPOSE_WORKER_VERSIONS } from "../src/cli/compose-project.js";
+import { AGENTMEMORY_WORKER_RESTART_CONDITION, COMPOSE_WORKER_VERSIONS } from "../src/cli/compose-project.js";
+import { composeCall } from "../src/cli/compose-control.js";
 import { afterAll, describe, expect, it } from "vitest";
 
 const engine = [
@@ -85,6 +86,19 @@ function start(project: { compose: string; namespace: string; data: string }): C
   const child = spawn(engine, ["compose", "--namespace", project.namespace, "--up", "--file", project.compose], { env: { ...cleanEnv(), III_COMPOSE_STATE_DIR: join(project.data, "compose-state"), III_BUNDLE_WORKERS_DISABLED: "1", HOME: join(project.root, "home") }, stdio: ["ignore", "ignore", "pipe"], detached: true });
   children.push(child); childLogs.set(child, ""); child.stderr?.on("data", (chunk) => childLogs.set(child, `${childLogs.get(child) ?? ""}${chunk}`)); return child;
 }
+const STATE_RESTART = "{ condition: on-failure, delay: 500ms, max_delay: 1s, max_attempts: 5, window: 60s }";
+// The app worker uses the condition the CLI writes into the real compose file.
+const APP_RESTART = `{ condition: ${AGENTMEMORY_WORKER_RESTART_CONDITION}, delay: 500ms, max_delay: 1s, max_attempts: 5, window: 60s }`;
+// Compose records the `sh` that runs the worker; the node process is its child.
+function nodeWorkerPid(shellPid: number): number {
+  const result = spawnSync("pgrep", ["-P", String(shellPid), "-f", "dist/index.mjs"], { encoding: "utf8" });
+  const pid = Number(result.stdout.trim().split("\n")[0]);
+  if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error(`no node worker under pid ${shellPid}: ${result.stdout}${result.stderr}`);
+  return pid;
+}
+function alive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
 function killTree(pid: number): void {
   try { process.kill(-pid, "SIGKILL"); } catch {}
   try { process.kill(pid, "SIGKILL"); } catch {}
@@ -148,4 +162,46 @@ describe.skipIf(!engine || process.platform !== "linux" || process.env.AGENTMEMO
       throw new Error(`saved memory was not recallable after state worker recovery (HTTP ${response.status}): ${JSON.stringify(await response.json())}`);
     } finally { if (child.pid) killTree(child.pid); }
   }, 120_000);
+
+  it("restarts the agentmemory worker after an outside SIGTERM makes it exit 0", async () => {
+    const project = prepare(STATE_RESTART, APP_RESTART);
+    const child = start(project);
+    try {
+      const ready = await waitFor(project, (s) => s.containers?.agentmemory?.status === "ready");
+      const oldShell = ready.containers.agentmemory.pid;
+      const base = `http://127.0.0.1:${project.rest}`;
+      expect((await fetch(`${base}/agentmemory/livez`)).status).toBe(200);
+      process.kill(nodeWorkerPid(oldShell), "SIGTERM");
+      const recovered = await waitFor(project, (s) => s.containers?.agentmemory?.status === "ready" && s.containers.agentmemory.pid !== oldShell, 60_000);
+      expect(recovered.containers.agentmemory.pid).not.toBe(oldShell);
+      expect((await fetch(`${base}/agentmemory/livez`)).status).toBe(200);
+      // The restarted worker must report health from its own samples, not stay "unknown".
+      const secret = readFileSync(join(project.data, "secret"), "utf8").trim();
+      let health = 0;
+      for (let i = 0; i < 100 && health !== 200; i++) {
+        health = (await fetch(`${base}/agentmemory/health`, { headers: { authorization: `Bearer ${secret}` } })).status;
+        if (health !== 200) await sleep(200);
+      }
+      expect(health).toBe(200);
+    } finally { if (child.pid) killTree(child.pid); }
+  }, 150_000);
+
+  it("leaves the agentmemory worker stopped after compose::down", async () => {
+    const project = prepare(STATE_RESTART, APP_RESTART);
+    const child = start(project);
+    try {
+      const ready = await waitFor(project, (s) => s.containers?.agentmemory?.status === "ready");
+      const oldShell = ready.containers.agentmemory.pid;
+      const oldNode = nodeWorkerPid(oldShell);
+      await composeCall({ engineUrl: `ws://127.0.0.1:${project.enginePort}`, namespace: project.namespace, functionId: "compose::down", file: project.compose, timeoutMs: 60_000 });
+      // Longer than the restart delay, so a relaunch would have happened by now.
+      await sleep(5_000);
+      expect(alive(oldNode)).toBe(false);
+      const after = JSON.parse(readFileSync(stateFile(project)!, "utf8"));
+      const pid = after.containers?.agentmemory?.pid;
+      expect(typeof pid === "number" && alive(pid)).toBe(false);
+      expect(spawnSync("pgrep", ["-f", `III_REST_PORT=${project.rest}`], { encoding: "utf8" }).stdout.trim()).toBe("");
+      expect((await fetch(`http://127.0.0.1:${project.rest}/agentmemory/livez`).then((r) => r.status, () => 0))).not.toBe(200);
+    } finally { if (child.pid) killTree(child.pid); }
+  }, 150_000);
 });

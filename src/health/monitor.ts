@@ -82,6 +82,7 @@ export function registerHealthMonitor(
     }
 
     const snapshot: HealthSnapshot = {
+      sampledAt: now,
       connectionState,
       liveEvents: getLiveEventsStats(),
       workers,
@@ -117,7 +118,7 @@ export function registerHealthMonitor(
   collectHealth().catch(() => {});
   const interval = setInterval(() => {
     collectHealth().catch(() => {});
-  }, 30_000);
+  }, HEALTH_SAMPLE_INTERVAL_MS);
   interval.unref();
 
   return {
@@ -125,6 +126,23 @@ export function registerHealthMonitor(
       clearInterval(interval);
     },
   };
+}
+
+const HEALTH_SAMPLE_INTERVAL_MS = 30_000;
+/** A snapshot older than three sampling periods no longer describes this worker. */
+export const HEALTH_MAX_AGE_MS = 3 * HEALTH_SAMPLE_INTERVAL_MS;
+
+/**
+ * True only for a snapshot that this worker process took recently. The stored snapshot
+ * outlives the worker, so one left by an earlier process is not evidence either.
+ */
+export function isFreshHealth(
+  health: HealthSnapshot | null | undefined,
+  nowMs: number = Date.now(),
+): health is HealthSnapshot {
+  if (typeof health?.sampledAt !== "number") return false;
+  const workerStartedAtMs = nowMs - process.uptime() * 1000;
+  return health.sampledAt >= workerStartedAtMs && nowMs - health.sampledAt <= HEALTH_MAX_AGE_MS;
 }
 
 export async function getLatestHealth(

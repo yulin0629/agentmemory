@@ -12,7 +12,7 @@ import { insightHttpResponse } from "../state/insight-response.js";
 import { StateKV, collectAll } from "../state/kv.js";
 import { pinGraphState } from "../state/graph-generation.js";
 import { addSessionToProjectIndex } from "../state/session-index.js";
-import { getLatestHealth } from "../health/monitor.js";
+import { getLatestHealth, isFreshHealth } from "../health/monitor.js";
 import type { MetricsStore } from "../eval/metrics-store.js";
 import type { ResilientProvider } from "../providers/resilient.js";
 import { III_PINNED_VERSION, VERSION } from "../version.js";
@@ -689,8 +689,9 @@ export function registerApiTriggers(
       const circuitBreaker =
         provider && "circuitState" in provider ? provider.circuitState : null;
 
-      const status = health?.status || "healthy";
-      const statusCode = status === "critical" ? 503 : 200;
+      // No snapshot, a stale one, or one from an earlier worker says nothing about now.
+      const status = isFreshHealth(health) ? health.status : "unknown";
+      const statusCode = status === "healthy" || status === "degraded" ? 200 : 503;
 
       return {
         status_code: statusCode,

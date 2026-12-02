@@ -59,12 +59,14 @@ describe("Worker Compose project", () => {
     expect(text).not.toContain("dependencies:");
     expect(text).not.toContain("      configuration: latest");
     expect(text).toContain("save_interval_ms: 2000");
-    expect(text.match(/condition: on-failure/g)).toHaveLength(3);
+    expect(text.match(/condition: on-failure/g)).toHaveLength(2);
+    expect(text).toMatch(/config_name: agentmemory\n    restart:\n      condition: always/);
     expect(text).toContain("default_timeout: 180000");
     expect(text).toContain("allowed_methods: [GET, POST, PUT, DELETE, OPTIONS]");
     expect(text).toContain("start_after: [state, http]");
     expect(text).toContain("required_default: true");
-    expect(text.match(/condition: on-failure/g)).toHaveLength(3);
+    expect(text.match(/condition: on-failure/g)).toHaveLength(2);
+    expect(text).toMatch(/config_name: agentmemory\n    restart:\n      condition: always/);
     expect(text.match(/max_attempts: 5/g)).toHaveLength(3);
     expect(text.match(/delay: 500ms/g)).toHaveLength(3);
     expect(text.match(/max_delay: 30s/g)).toHaveLength(3);

@@ -55,7 +55,7 @@ containers:
     startup_timeout: 300s
     config_name: agentmemory
     restart:
-      condition: on-failure
+      condition: always
       delay: 500ms
       max_delay: 30s
       max_attempts: 5
