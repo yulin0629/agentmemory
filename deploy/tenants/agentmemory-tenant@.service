@@ -1,0 +1,38 @@
+[Unit]
+Description=agentmemory tenant instance (%i)
+After=network-online.target agentmemory-tenants-firewall.service
+Wants=network-online.target
+# Never run a tenant without the loopback firewall: without it the tenant process can reach
+# other loopback services on this host.
+Requires=agentmemory-tenants-firewall.service
+
+[Service]
+Type=forking
+User=am-%i
+Group=am-%i
+WorkingDirectory=/var/lib/agentmemory-tenants/%i
+EnvironmentFile=/etc/agentmemory-tenants/%i.env
+Environment=HOME=/var/lib/agentmemory-tenants/%i
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+# Explicit data dir: the CLI otherwise picks one from the working directory and can open an empty store.
+Environment=AGENTMEMORY_DATA_DIR=/var/lib/agentmemory-tenants/%i/.agentmemory/data
+# Pre-staged state/http workers: no registry download at start.
+Environment=AGENTMEMORY_WORKER_BIN_DIR=/opt/agentmemory/workers
+Environment=AGENTMEMORY_READY_TIMEOUT_MS=900000
+PIDFile=/var/lib/agentmemory-tenants/%i/.agentmemory/compose.pid
+ExecStart=/opt/agentmemory/start-compose.sh /opt/agentmemory/releases/current/dist/cli.mjs --port ${AM_PORT}
+ExecStop=/usr/bin/node /opt/agentmemory/releases/current/dist/cli.mjs stop --port ${AM_PORT}
+TimeoutStartSec=1200
+TimeoutStopSec=180
+Restart=always
+RestartSec=10
+# Keep MemoryMax equal to MEMORY_MAX_MB in am-tenant. Over the limit the instance is killed and restarts.
+# No network except loopback: the LLM pool is on loopback, and the workers are pre-staged.
+# This keeps a tenant process away from containers, the tailnet and the cloud metadata service.
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryHigh=1G
+MemoryMax=1500M
+
+[Install]
+WantedBy=multi-user.target

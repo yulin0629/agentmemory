@@ -1,0 +1,9 @@
+[Unit]
+Description=Archive and upload every agentmemory tenant (brief stop per tenant)
+
+[Service]
+Type=oneshot
+User=@OPERATOR@
+Environment=HOME=@OPERATOR_HOME@
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/opt/agentmemory/tenants/am-tenant backup --notify

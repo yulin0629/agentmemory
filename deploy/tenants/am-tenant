@@ -1,0 +1,662 @@
+#!/usr/bin/env python3
+"""Manage private agentmemory instances, one per person, on one host.
+
+Everything about a tenant is derived from its registry entry (name + slot).
+Run as the operator account; privileged steps go through sudo.
+See README.md in this directory.
+"""
+import argparse
+import base64
+import datetime
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+
+HERE = pathlib.Path(__file__).resolve().parent
+ETC = pathlib.Path("/etc/agentmemory-tenants")
+REGISTRY = ETC / "tenants.json"
+CONFIG = ETC / "config.json"          # written by `tunnel-init`: domain, zone_id, tunnel_id
+TUNNEL_CREDENTIALS = ETC / "tunnel.json"
+TUNNEL_NAME = "agentmemory-tenants"
+ENV_TEMPLATE = ETC / "tenant.env"     # operator-maintained LLM settings copied into each tenant's .env
+FIREWALL = ETC / "firewall.nft"
+TUNNEL_CONFIG = ETC / "cloudflared.yml"
+HOMES = pathlib.Path("/var/lib/agentmemory-tenants")
+OPT = pathlib.Path("/opt/agentmemory")
+STATE = pathlib.Path.home() / ".local/state/am-tenant"   # high-water marks, owned by the operator
+
+MAX_SLOTS = 8
+MEMORY_MAX_MB = 1500        # per-tenant cgroup limit in agentmemory-tenant@.service; keep the two equal
+RESERVE_MB = 4096           # free memory that must remain after admitting one more tenant
+DISK_WARN_MB = 3072         # per-tenant data size that `check` reports
+SHARED_LOOPBACK_PORTS = (53, 18662)   # DNS over TCP, LLM pool (sub2api)
+NAME_RE = re.compile(r"[a-z][a-z0-9-]{0,19}[a-z0-9]")   # a DNS label; use fullmatch
+BACKUP_REMOTE = "oci:agentmemory-backup/tenants"
+RCLONE = str(pathlib.Path.home() / ".local/share/mise/shims/rclone")
+NOTIFY = str(pathlib.Path.home() / ".local/bin/notify")
+
+
+class Fail(Exception):
+    pass
+
+
+# Settings the tenant template must not carry: they would open, merge or relocate tenant instances.
+FORBIDDEN_TEMPLATE_KEYS = re.compile(
+    r"^\s*(AGENTMEMORY_AUTH|AGENTMEMORY_SECRET|AGENTMEMORY_DATA_DIR|AGENTMEMORY_ENV_FILE|AGENTMEMORY_VIEWER_HOST|III_\w+)\s*=", re.M)
+EXIT_PROBLEMS = 3           # `check` found problems and reported them; the timer unit accepts this code
+
+
+# ---------- derived layout ----------
+
+def layout(t):
+    port = 3111 + 100 * t["slot"]
+    home = HOMES / t["name"]
+    return {
+        "name": t["name"],
+        "user": f"am-{t['name']}",
+        "port": port,
+        # REST, streams, viewer, metrics, engine: the CLI derives these from the REST port.
+        "ports": (port, port + 1, port + 2, port + 6353, port + 46023),
+        "home": home,
+        "root": home / ".agentmemory",
+        "unit": f"agentmemory-tenant@{t['name']}.service",
+    }
+
+
+# ---------- helpers ----------
+
+def run(*cmd, check=True, capture=True, input=None):
+    r = subprocess.run(cmd, text=True, capture_output=capture, input=input)
+    if check and r.returncode != 0:
+        raise Fail(f"{' '.join(cmd)} -> exit {r.returncode}: {(r.stderr or r.stdout or '').strip()[-400:]}")
+    return r
+
+
+def sudo(*cmd, **kw):
+    return run("sudo", "-n", *cmd, **kw)
+
+
+def root_read(path):
+    r = sudo("cat", str(path), check=False)
+    return r.stdout if r.returncode == 0 else None
+
+
+def root_write(path, content, mode="644", owner="root:root"):
+    """Install content at path; return True when the file changed."""
+    if root_read(path) == content:
+        return False
+    with tempfile.NamedTemporaryFile("w", delete=False) as f:
+        f.write(content)
+    try:
+        o, g = owner.split(":")
+        # Install next to the target, then rename: an interrupted write never leaves a partial file.
+        staging = f"{path}.am-tenant-new"
+        sudo("install", "-D", "-m", mode, "-o", o, "-g", g, f.name, staging)
+        sudo("mv", "-f", staging, str(path))
+    finally:
+        os.unlink(f.name)
+    return True
+
+
+def load_registry():
+    # Only a missing file means "no tenants". An unreadable or empty file must not be taken for an
+    # empty registry: apply would then drop the firewall rules of tenants that are still running.
+    if sudo("test", "-e", str(REGISTRY), check=False).returncode != 0:
+        return {"tenants": [], "retired": []}
+    raw = root_read(REGISTRY)
+    try:
+        reg = json.loads(raw or "")
+        tenants = reg["tenants"]
+        reg.setdefault("retired", [])
+        for t in tenants:
+            if (not isinstance(t.get("name"), str) or not NAME_RE.fullmatch(t["name"])
+                    or t.get("slot") not in range(1, MAX_SLOTS + 1)):
+                raise Fail(f"{REGISTRY}: invalid entry {t}")
+    except (ValueError, KeyError, TypeError, AttributeError) as e:
+        raise Fail(f"{REGISTRY} exists but is unreadable or malformed ({e}); fix it before running anything")
+    names = [t["name"] for t in tenants]
+    slots = [t["slot"] for t in tenants]
+    if len(set(names)) != len(names) or len(set(slots)) != len(slots):
+        raise Fail(f"{REGISTRY}: duplicate name or slot")
+    return reg
+
+
+def save_registry(reg):
+    root_write(REGISTRY, json.dumps(reg, indent=2) + "\n", mode="644")
+
+
+def load_config():
+    raw = root_read(CONFIG)
+    return json.loads(raw) if raw else {}
+
+
+def hostname(cfg, name):
+    return f"am-{name}.{cfg['domain']}"
+
+
+def secret_of(lay):
+    s = root_read(lay["root"] / "secret")
+    return s.strip() if s else ""
+
+
+def http(port, path, secret, timeout=20):
+    """Return (status, parsed-json-or-None). status 0 means no connection."""
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers={"Authorization": f"Bearer {secret}"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read() or b"null")
+    except urllib.error.HTTPError as e:
+        return e.code, None
+    except Exception:
+        return 0, None
+
+
+_cf_auth = None
+
+
+def cf(method, path, body=None):
+    """Call the Cloudflare API with the operator's management token. `{account}` in path is filled in."""
+    global _cf_auth
+    if _cf_auth is None:
+        # The tokens live in zsh secret files that only interactive shells load.
+        out = run("zsh", "-c", "source ~/.zsh/secrets-cloudflare.zsh; source ~/.zsh/secrets-cloudflare-hermes.zsh; "
+                  "print -r -- $CLOUDFLARE_HERMES_API_TOKEN; print -r -- $CLOUDFLARE_ACCOUNT_ID").stdout.split("\n")
+        if len(out) < 2 or not out[0] or not out[1]:
+            raise Fail("Cloudflare token or account id not found in ~/.zsh/secrets-cloudflare*.zsh")
+        _cf_auth = (out[0], out[1])
+    req = urllib.request.Request("https://api.cloudflare.com/client/v4" + path.replace("{account}", _cf_auth[1]),
+                                 method=method, data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"Authorization": f"Bearer {_cf_auth[0]}", "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            d = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        raise Fail(f"Cloudflare {method} {path}: HTTP {e.code} {e.read()[:300].decode(errors='replace')}")
+    if not d.get("success"):
+        raise Fail(f"Cloudflare {method} {path}: {d.get('errors')}")
+    return d["result"]
+
+
+def dns_records(cfg, name):
+    return cf("GET", f"/zones/{cfg['zone_id']}/dns_records?name={hostname(cfg, name)}")
+
+
+def ensure_dns(cfg, name):
+    target = f"{cfg['tunnel_id']}.cfargotunnel.com"
+    found = dns_records(cfg, name)
+    if any(r["type"] == "CNAME" and r["content"] == target for r in found):
+        return
+    if found:
+        raise Fail(f"{hostname(cfg, name)} already has a DNS record that does not point to the tenant tunnel")
+    cf("POST", f"/zones/{cfg['zone_id']}/dns_records",
+       {"type": "CNAME", "name": hostname(cfg, name), "content": target, "proxied": True,
+        "comment": "agentmemory tenant (am-tenant)"})
+
+
+def remove_dns(cfg, name):
+    target = f"{cfg['tunnel_id']}.cfargotunnel.com"
+    for r in dns_records(cfg, name):
+        if r["type"] == "CNAME" and r["content"] == target:
+            cf("DELETE", f"/zones/{cfg['zone_id']}/dns_records/{r['id']}")
+
+
+def mem_available_mb():
+    for line in open("/proc/meminfo"):
+        if line.startswith("MemAvailable:"):
+            return int(line.split()[1]) // 1024
+    raise Fail("MemAvailable not found in /proc/meminfo")
+
+
+# ---------- rendering ----------
+
+def render_firewall(reg):
+    lines = [
+        "# Generated by am-tenant from tenants.json. Do not edit.",
+        "# A tenant account may open loopback TCP connections only to its own ports and the shared ones.",
+        "# Without this the tenant process could reach other loopback services on the host,",
+        "# including the operator's own agentmemory, which accepts unauthenticated loopback requests.",
+        "table inet agentmemory_tenants",
+        "delete table inet agentmemory_tenants",
+        "table inet agentmemory_tenants {",
+        "  chain output {",
+        "    type filter hook output priority filter; policy accept;",
+    ]
+    for t in sorted(reg["tenants"], key=lambda t: t["slot"]):
+        lay = layout(t)
+        ports = ", ".join(str(p) for p in sorted(set(lay["ports"]) | set(SHARED_LOOPBACK_PORTS)))
+        lines.append(
+            f'    meta skuid "{lay["user"]}" oifname "lo" ct state new tcp dport != {{ {ports} }} counter reject with tcp reset'
+        )
+    lines += ["  }", "}", ""]
+    return "\n".join(lines)
+
+
+def render_tunnel(reg, cfg):
+    lines = ["# Generated by am-tenant from tenants.json. Do not edit.", f"tunnel: {cfg['tunnel_id']}",
+             f"credentials-file: {TUNNEL_CREDENTIALS}", "ingress:"]
+    for t in sorted(reg["tenants"], key=lambda t: t["slot"]):
+        lines += [f"  - hostname: {hostname(cfg, t['name'])}",
+                  "    path: ^/agentmemory/.*$",
+                  f"    service: http://127.0.0.1:{layout(t)['port']}"]
+    lines += ["  - service: http_status:404", ""]
+    return "\n".join(lines)
+
+
+# ---------- apply ----------
+
+UNITS = ("agentmemory-tenant@.service", "agentmemory-tenants-firewall.service", "agentmemory-tenants-tunnel.service",
+         "am-tenant-check.service", "am-tenant-check.timer", "am-tenant-backup.service", "am-tenant-backup.timer")
+
+
+def ensure_host_files():
+    """Install this directory's units and the tool itself; the timers run the installed copy."""
+    operator = run("id", "-un").stdout.strip()
+    changed = tenant_unit_changed = False
+    for unit in UNITS:
+        text = (HERE / unit).read_text().replace("@OPERATOR_HOME@", str(pathlib.Path.home())).replace("@OPERATOR@", operator)
+        wrote = root_write(f"/etc/systemd/system/{unit}", text)
+        changed |= wrote
+        tenant_unit_changed |= wrote and unit == "agentmemory-tenant@.service"
+    root_write(OPT / "start-compose.sh", (HERE / "start-compose.sh").read_text(), mode="755")
+    root_write(OPT / "tenants/am-tenant", pathlib.Path(__file__).read_text(), mode="755")
+    for unit in UNITS:   # the installed copy reads its unit files from its own directory
+        root_write(OPT / "tenants" / unit, (HERE / unit).read_text())
+    root_write(OPT / "tenants/start-compose.sh", (HERE / "start-compose.sh").read_text(), mode="755")
+    sudo("ln", "-sfn", str(OPT / "tenants/am-tenant"), "/usr/local/bin/am-tenant")
+    if changed:
+        sudo("systemctl", "daemon-reload")
+    for timer in ("am-tenant-check.timer", "am-tenant-backup.timer"):
+        sudo("systemctl", "enable", "-q", "--now", timer)
+    if not (OPT / "releases/current/dist/cli.mjs").exists():
+        raise Fail(f"no release at {OPT}/releases/current; run: am-tenant release <release-dir>")
+    return tenant_unit_changed
+
+
+def running_tenant_units():
+    out = run("systemctl", "list-units", "--plain", "--no-legend", "--all", "--state=active,activating,reloading",
+              "agentmemory-tenant@*.service").stdout
+    return {line.split()[0][len("agentmemory-tenant@"):-len(".service")] for line in out.splitlines() if line.strip()}
+
+
+def ensure_tenant(t, template):
+    """Create or converge one tenant. Return True when its instance must be restarted."""
+    lay = layout(t)
+    if run("id", lay["user"], check=False).returncode != 0:
+        sudo("useradd", "--system", "--create-home", "--home-dir", str(lay["home"]),
+             "--shell", "/usr/sbin/nologin", lay["user"])
+    sudo("chmod", "700", str(lay["home"]))
+    sudo("-u", lay["user"], "sh", "-c",
+         'mkdir -p "$HOME/.agentmemory/bin" "$HOME/.agentmemory/data" && chmod 700 "$HOME/.agentmemory" '
+         f'&& ln -sfn {OPT}/bin/iii "$HOME/.agentmemory/bin/iii"')
+    restart = root_write(ETC / f"{t['name']}.env", f"AM_PORT={lay['port']}\n")
+    if template is not None:
+        restart |= root_write(lay["root"] / ".env", template, mode="600", owner=f"{lay['user']}:{lay['user']}")
+    return restart
+
+
+def apply(reg):
+    # A running tenant that the registry does not name would lose its firewall rule below.
+    unknown = running_tenant_units() - {t["name"] for t in reg["tenants"]}
+    if unknown:
+        raise Fail(f"tenant units are running but not in {REGISTRY}: {sorted(unknown)}; "
+                   "restore the registry or stop them with `systemctl disable --now agentmemory-tenant@<name>`")
+    template = root_read(ENV_TEMPLATE)
+    if template is None:
+        print(f"note: {ENV_TEMPLATE} is missing; tenants run without LLM features")
+    elif FORBIDDEN_TEMPLATE_KEYS.search(template):
+        raise Fail(f"{ENV_TEMPLATE} sets a key that tenants must not share or change "
+                   "(AGENTMEMORY_AUTH, AGENTMEMORY_SECRET, AGENTMEMORY_DATA_DIR, AGENTMEMORY_ENV_FILE, "
+                   "AGENTMEMORY_VIEWER_HOST, III_*); remove it")
+    unit_changed = ensure_host_files()
+    restarts = {t["name"]: ensure_tenant(t, template) or unit_changed for t in reg["tenants"]}
+
+    if root_write(FIREWALL, render_firewall(reg)):
+        sudo("nft", "-c", "-f", str(FIREWALL))
+    sudo("systemctl", "enable", "-q", "agentmemory-tenants-firewall.service")
+    # reload, not restart: tenant units Require this unit, so a restart would restart every tenant.
+    fw_active = run("systemctl", "is-active", "-q", "agentmemory-tenants-firewall.service", check=False).returncode == 0
+    sudo("systemctl", "reload" if fw_active else "start", "agentmemory-tenants-firewall.service")
+
+    for t in reg["tenants"]:
+        lay = layout(t)
+        sudo("systemctl", "enable", "-q", lay["unit"])
+        active = run("systemctl", "is-active", "-q", lay["unit"], check=False).returncode == 0
+        if not active or restarts[t["name"]]:
+            sudo("systemctl", "restart", lay["unit"])
+
+    cfg = load_config()
+    if cfg.get("tunnel_id"):
+        changed = root_write(TUNNEL_CONFIG, render_tunnel(reg, cfg))
+        sudo("systemctl", "enable", "-q", "agentmemory-tenants-tunnel.service")
+        tunnel_active = run("systemctl", "is-active", "-q", "agentmemory-tenants-tunnel.service", check=False).returncode == 0
+        if changed or not tunnel_active:
+            sudo("systemctl", "restart", "agentmemory-tenants-tunnel.service")
+        for t in reg["tenants"]:
+            ensure_dns(cfg, t["name"])
+    else:
+        print(f"note: no tunnel yet (run: am-tenant tunnel-init <domain>); tenants are reachable on loopback only")
+
+    problems = check(reg, quiet=True)
+    if problems:
+        raise Fail("apply finished with problems:\n  " + "\n  ".join(problems))
+
+
+# ---------- check ----------
+
+def check_tenant(t):
+    """Return a list of problem strings for one tenant; empty means healthy."""
+    lay = layout(t)
+    out = []
+    if run("systemctl", "is-active", "-q", lay["unit"], check=False).returncode != 0:
+        return [f"{t['name']}: unit {lay['unit']} is not active"]
+    secret = secret_of(lay)
+    if not secret:
+        return [f"{t['name']}: no API secret at {lay['root']}/secret (instance would be open or broken)"]
+    status, _ = http(lay["port"], "/agentmemory/sessions", "wrong-secret")
+    if status != 401:
+        out.append(f"{t['name']}: a wrong credential got HTTP {status}, expected 401")
+    status, body = http(lay["port"], "/agentmemory/sessions", secret)
+    if status != 200 or not isinstance(body, dict):
+        return out + [f"{t['name']}: sessions request got HTTP {status}"]
+    count = len(body.get("sessions", []))
+    STATE.mkdir(parents=True, exist_ok=True)
+    mark = STATE / f"{t['name']}.highwater"
+    try:
+        high = int(mark.read_text())
+    except (OSError, ValueError):
+        high = 0
+    # A count far below the high-water mark means the instance opened another (empty) store.
+    if count < high * 0.9:
+        out.append(f"{t['name']}: {count} sessions, was {high}; the instance may have opened an empty store")
+    elif count > high:
+        mark.write_text(str(count))
+    mem = run("systemctl", "show", lay["unit"], "-p", "MemoryCurrent", "--value").stdout.strip()
+    used = int(mem) // 2**20 if mem.isdigit() else 0
+    if used > MEMORY_MAX_MB * 0.9:
+        out.append(f"{t['name']}: memory {used} MB is near the {MEMORY_MAX_MB} MB limit")
+    disk = int(sudo("du", "-sm", str(lay["home"])).stdout.split()[0])
+    if disk > DISK_WARN_MB:
+        out.append(f"{t['name']}: data is {disk} MB, over {DISK_WARN_MB} MB")
+    return out
+
+
+def check(reg, quiet=False, notify=False):
+    problems = []
+    printed_any = False
+    loaded = sudo("nft", "list", "table", "inet", "agentmemory_tenants", check=False)
+    for t in reg["tenants"]:
+        found = check_tenant(t)
+        if loaded.returncode != 0 or f'skuid {uid_of(layout(t)["user"])} ' not in loaded.stdout:
+            found.append(f"{t['name']}: firewall rule is not loaded")
+        problems += found
+        printed_any = True
+        if notify:
+            key = f"am-tenant-{t['name']}"
+            if found:
+                run(NOTIFY, "act", key, "Agent Memory 租戶異常：" + "；".join(found))
+            else:
+                run(NOTIFY, "ok", key)
+    if not quiet:
+        print(f"checked {len(reg['tenants'])} tenant(s): {[t['name'] for t in reg['tenants']] if printed_any else '<none>'}")
+        for p in problems:
+            print("PROBLEM", p)
+    return problems
+
+
+def uid_of(user):
+    r = run("id", "-u", user, check=False)
+    return r.stdout.strip() if r.returncode == 0 else "?"
+
+
+# ---------- commands ----------
+
+def cmd_add(args):
+    reg = load_registry()
+    name = args.name
+    if not NAME_RE.fullmatch(name):
+        raise Fail("name must be 2-21 characters: a-z, 0-9 or -, starting with a letter and not ending with -")
+    if name in reg.get("retired", []):
+        raise Fail(f"'{name}' was used before and is retired; pick another name")
+    if any(t["name"] == name for t in reg["tenants"]):
+        print(f"'{name}' already exists; converging")
+    else:
+        free = [s for s in range(1, MAX_SLOTS + 1) if s not in {t["slot"] for t in reg["tenants"]}]
+        if not free:
+            raise Fail(f"all {MAX_SLOTS} slots are in use")
+        avail = mem_available_mb()
+        if avail - MEMORY_MAX_MB < RESERVE_MB:
+            raise Fail(f"not enough memory: {avail} MB available, need {MEMORY_MAX_MB} + {RESERVE_MB} reserve")
+        reg["tenants"].append({"name": name, "slot": free[0]})
+        save_registry(reg)
+    apply(reg)
+    cmd_invite(args)
+
+
+def cmd_invite(args):
+    reg = load_registry()
+    t = next((t for t in reg["tenants"] if t["name"] == args.name), None)
+    if not t:
+        raise Fail(f"no tenant '{args.name}'")
+    lay, cfg = layout(t), load_config()
+    url = f"https://{hostname(cfg, t['name'])}" if cfg.get("tunnel_id") else f"http://127.0.0.1:{lay['port']}"
+    print(f"AGENTMEMORY_URL={url}")
+    print(f"AGENTMEMORY_SECRET={secret_of(lay)}")
+
+
+def cmd_remove(args):
+    reg = load_registry()
+    t = next((t for t in reg["tenants"] if t["name"] == args.name), None)
+    if not t and args.name in reg["retired"]:
+        # An earlier remove was interrupted after the registry update: finish the cleanup.
+        cleanup_removed({"name": args.name, "slot": 1})
+        print(f"'{args.name}' was already retired; leftovers cleaned up")
+        return
+    if not t:
+        raise Fail(f"no tenant '{args.name}'")
+    lay = layout(t)
+    # Order matters. Stop the instance, then take it out of the registry and regenerate the firewall and
+    # tunnel from it, and only then delete the account: the firewall file must never name a missing account
+    # (it would fail to load and every tenant unit requires it).
+    sudo("systemctl", "disable", "--now", lay["unit"])
+    if t["name"] in running_tenant_units():
+        raise Fail(f"{lay['unit']} did not stop; nothing was removed")
+    reg["tenants"] = [x for x in reg["tenants"] if x["name"] != t["name"]]
+    reg["retired"].append(t["name"])
+    save_registry(reg)
+    apply(reg)
+    cleanup_removed(t)
+    dest = HOMES / ".removed"
+    print(f"removed '{t['name']}'; data kept at {dest} (delete it by hand when no longer needed)")
+
+
+def cleanup_removed(t):
+    """Delete what is left of a tenant that is no longer in the registry. Safe to repeat."""
+    lay = layout(t)
+    dest = HOMES / ".removed" / f"{t['name']}-{datetime.date.today().isoformat()}"
+    sudo("mkdir", "-p", str(dest.parent))
+    sudo("chmod", "700", str(dest.parent))
+    if sudo("test", "-e", str(lay["home"]), check=False).returncode == 0:
+        sudo("mv", str(lay["home"]), str(dest))
+    if run("id", lay["user"], check=False).returncode == 0:
+        sudo("userdel", lay["user"])
+    sudo("rm", "-f", str(ETC / f"{t['name']}.env"))
+    cfg = load_config()
+    if cfg.get("tunnel_id"):
+        try:
+            remove_dns(cfg, t["name"])
+        except Fail as e:   # the tunnel no longer routes this hostname; a leftover record only returns 404
+            print(f"warning: DNS record for {hostname(cfg, t['name'])} was not removed: {e}")
+
+
+def cmd_list(args):
+    reg = load_registry()
+    print(f"{'name':<14}{'slot':<6}{'port':<7}{'state':<10}{'mem MB':<8}{'disk MB':<9}sessions")
+    for t in sorted(reg["tenants"], key=lambda t: t["slot"]):
+        lay = layout(t)
+        state = run("systemctl", "is-active", lay["unit"], check=False).stdout.strip()
+        mem = run("systemctl", "show", lay["unit"], "-p", "MemoryCurrent", "--value").stdout.strip()
+        mem = int(mem) // 2**20 if mem.isdigit() else "-"
+        disk = sudo("du", "-sm", str(lay["home"]), check=False).stdout.split()[:1] or ["-"]
+        status, body = http(lay["port"], "/agentmemory/sessions", secret_of(lay))
+        sessions = len(body["sessions"]) if status == 200 and isinstance(body, dict) else f"HTTP {status}"
+        print(f"{t['name']:<14}{t['slot']:<6}{lay['port']:<7}{state:<10}{mem!s:<8}{disk[0]:<9}{sessions}")
+    if reg.get("retired"):
+        print("retired names:", ", ".join(reg["retired"]))
+
+
+def cmd_apply(args):
+    apply(load_registry())
+    print("ok")
+
+
+def cmd_check(args):
+    problems = check(load_registry(), notify=args.notify)
+    sys.exit(EXIT_PROBLEMS if problems else 0)
+
+
+def cmd_release(args):
+    """Copy a release directory to the shared read-only location and restart tenants one by one."""
+    src = pathlib.Path(args.dir).resolve()
+    if not (src / "dist/cli.mjs").exists():
+        raise Fail(f"{src} is not a release directory (no dist/cli.mjs)")
+    name = args.name or src.parent.name
+    dest = OPT / "releases" / name
+    sudo("mkdir", "-p", str(OPT / "releases"), str(OPT / "workers"), str(OPT / "bin"))
+    current = OPT / "releases/current"
+    previous = os.readlink(current) if current.is_symlink() else None
+    if not dest.exists():
+        # Copy under a temporary name, then rename: an interrupted copy is never taken for a release.
+        staging = OPT / "releases" / f".{name}.copying"
+        sudo("rm", "-rf", str(staging))
+        sudo("cp", "-a", str(src), str(staging))
+        sudo("mv", str(staging), str(dest))
+    for binary, target in ((args.iii, OPT / "bin/iii"), (args.state_worker, OPT / "workers/state"),
+                           (args.http_worker, OPT / "workers/http")):
+        if binary:
+            sudo("install", "-m", "755", binary, str(target))
+    sudo("chown", "-R", "root:root", str(OPT))
+    sudo("chmod", "-R", "a+rX,go-w", str(OPT))
+    sudo("ln", "-sfn", name, str(OPT / "releases/current"))
+    reg = load_registry()
+    ensure_host_files()
+    for t in reg["tenants"]:
+        sudo("systemctl", "restart", layout(t)["unit"])
+        found = check_tenant(t)
+        if found:
+            if previous:
+                sudo("ln", "-sfn", previous, str(current))
+            raise Fail(f"stopped after {t['name']}: " + "; ".join(found)
+                       + f"\ncurrent points back at {previous}; restart {layout(t)['unit']} after fixing")
+    print(f"release {name} is current; restarted {len(reg['tenants'])} tenant(s)")
+
+
+def cmd_tunnel_init(args):
+    """Create the tenants' own Cloudflare Tunnel once. The host's main tunnel is not touched."""
+    cfg = load_config()
+    if cfg.get("tunnel_id") and cfg.get("domain") != args.domain:
+        raise Fail(f"the tunnel is already set up for {cfg.get('domain')}, not {args.domain}")
+    if not cfg.get("tunnel_id"):
+        zones = cf("GET", f"/zones?name={args.domain}")
+        if not zones:
+            raise Fail(f"zone {args.domain} not found with this token")
+        if cf("GET", f"/accounts/{{account}}/cfd_tunnel?name={TUNNEL_NAME}&is_deleted=false"):
+            raise Fail(f"a tunnel named {TUNNEL_NAME} exists but {CONFIG} does not know it; "
+                       "delete it in Cloudflare or restore config.json and tunnel.json")
+        secret = base64.b64encode(os.urandom(32)).decode()
+        tunnel = cf("POST", "/accounts/{account}/cfd_tunnel",
+                    {"name": TUNNEL_NAME, "tunnel_secret": secret, "config_src": "local"})
+        # Credentials first: a crash after this line leaves a tunnel the next run reports by name.
+        root_write(TUNNEL_CREDENTIALS, json.dumps({"AccountTag": _cf_auth[1], "TunnelSecret": secret,
+                                                   "TunnelID": tunnel["id"]}) + "\n", mode="600")
+        root_write(CONFIG, json.dumps({"domain": args.domain, "zone_id": zones[0]["id"],
+                                       "tunnel_id": tunnel["id"]}, indent=2) + "\n")
+    apply(load_registry())
+    print("ok")
+
+
+def cmd_backup(args):
+    """Stop each tenant briefly, archive its home, upload it, start it again."""
+    reg = load_registry()
+    stamp = datetime.date.today().isoformat()
+    failed = []
+    for t in reg["tenants"]:
+        lay = layout(t)
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="am-tenant-backup-"))
+        archive = tmp / f"{t['name']}-{stamp}.tar.gz"
+        try:
+            sudo("systemctl", "stop", lay["unit"])
+            try:
+                # --exclude: downloaded worker packages and engine logs are reproducible.
+                sudo("tar", "-czf", str(archive), "-C", str(HOMES), "--exclude=compose-state", t["name"])
+            finally:
+                sudo("systemctl", "start", lay["unit"])
+            sudo("chown", f"{os.getuid()}:{os.getgid()}", str(archive))
+            run(RCLONE, "copy", str(archive), f"{BACKUP_REMOTE}/{t['name']}/")
+            run(RCLONE, "delete", "--min-age", "30d", f"{BACKUP_REMOTE}/{t['name']}/")
+            print(f"{t['name']}: uploaded {archive.name} ({archive.stat().st_size // 2**20} MB)")
+        except Fail as e:
+            failed.append(f"{t['name']}: {e}")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    if args.notify:
+        if failed:
+            run(NOTIFY, "act", "am-tenant-backup", "Agent Memory 租戶備份失敗：" + "；".join(failed))
+        else:
+            run(NOTIFY, "ok", "am-tenant-backup")
+    print(f"backed up {len(reg['tenants']) - len(failed)} of {len(reg['tenants'])} tenant(s)")
+    if failed:
+        raise Fail("\n".join(failed))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = p.add_subparsers(dest="cmd", required=True)
+    for name, fn, help_ in (("add", cmd_add, "create a tenant and print its invite"),
+                            ("remove", cmd_remove, "stop a tenant, keep its data aside, retire the name"),
+                            ("invite", cmd_invite, "print a tenant's URL and credential")):
+        s = sub.add_parser(name, help=help_)
+        s.add_argument("name")
+        s.set_defaults(fn=fn)
+    sub.add_parser("list", help="show every tenant").set_defaults(fn=cmd_list)
+    sub.add_parser("apply", help="converge the host to tenants.json").set_defaults(fn=cmd_apply)
+    for name, fn, help_ in (("check", cmd_check, f"verify every tenant; exit {EXIT_PROBLEMS} on any problem"),
+                            ("backup", cmd_backup, "archive and upload every tenant")):
+        s = sub.add_parser(name, help=help_)
+        s.add_argument("--notify", action="store_true", help="report through notify")
+        s.set_defaults(fn=fn)
+    s = sub.add_parser("tunnel-init", help="create the tenants' Cloudflare Tunnel (once)")
+    s.add_argument("domain", help="zone that will hold am-<name>.<domain>")
+    s.set_defaults(fn=cmd_tunnel_init)
+    s = sub.add_parser("release", help="install a release for tenants and restart them")
+    s.add_argument("dir", help="release directory containing dist/cli.mjs")
+    s.add_argument("--name")
+    s.add_argument("--iii", help="iii engine binary matching the release's pinned version")
+    s.add_argument("--state-worker")
+    s.add_argument("--http-worker")
+    s.set_defaults(fn=cmd_release)
+    args = p.parse_args()
+    try:
+        args.fn(args)
+    except Fail as e:
+        print(f"am-tenant: {e}", file=sys.stderr)
+        crash_notice(args, str(e))
+        sys.exit(2)
+    except Exception as e:   # a timer run must not die silently
+        crash_notice(args, f"{type(e).__name__}: {e}")
+        raise
+
+
+def crash_notice(args, text):
+    if getattr(args, "notify", False):
+        run(NOTIFY, "act", f"am-tenant-{args.cmd}-failed", f"Agent Memory 租戶的 {args.cmd} 執行失敗：{text[:500]}", check=False)
+
+
+if __name__ == "__main__":
+    main()

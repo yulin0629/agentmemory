@@ -1,0 +1,12 @@
+[Unit]
+Description=Cloudflare Tunnel for agentmemory tenants (separate from the host's main tunnel)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/cloudflared --no-autoupdate --config /etc/agentmemory-tenants/cloudflared.yml tunnel run
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

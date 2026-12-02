@@ -1,0 +1,11 @@
+[Unit]
+Description=Verify every agentmemory tenant instance
+
+[Service]
+Type=oneshot
+User=@OPERATOR@
+Environment=HOME=@OPERATOR_HOME@
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/opt/agentmemory/tenants/am-tenant check --notify
+# exit 3 means problems were found and already reported through notify; any other failure is a real failure.
+SuccessExitStatus=3

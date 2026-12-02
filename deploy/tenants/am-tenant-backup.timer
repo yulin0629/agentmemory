@@ -1,0 +1,9 @@
+[Unit]
+Description=Archive and upload every agentmemory tenant (brief stop per tenant)
+
+[Timer]
+OnCalendar=*-*-* 19:43:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

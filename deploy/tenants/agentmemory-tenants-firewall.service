@@ -1,0 +1,12 @@
+[Unit]
+Description=Loopback firewall for agentmemory tenant accounts
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/agentmemory-tenants/firewall.nft
+ExecReload=/usr/sbin/nft -f /etc/agentmemory-tenants/firewall.nft
+ExecStop=/usr/sbin/nft delete table inet agentmemory_tenants
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,9 @@
+[Unit]
+Description=Verify every agentmemory tenant instance
+
+[Timer]
+OnCalendar=*:0/10
+Persistent=true
+
+[Install]
+WantedBy=timers.target
