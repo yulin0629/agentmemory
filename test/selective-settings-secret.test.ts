@@ -32,3 +32,30 @@ describe("selective hook settings", () => {
     expect(selectiveSettings().secret).toBe("env-file-secret");
   });
 });
+
+describe("selective hook settings from Claude Code plugin options", () => {
+  function withPluginOptions(url: string, secret: string): void {
+    home = mkdtempSync(join(tmpdir(), "am-selective-plugin-"));
+    vi.stubEnv("HOME", home);
+    vi.stubEnv("AGENTMEMORY_ENV_FILE", join(home, "missing.env"));
+    vi.stubEnv("AGENTMEMORY_URL", "");
+    vi.stubEnv("AGENTMEMORY_SECRET", "");
+    vi.stubEnv("CLAUDE_PLUGIN_OPTION_AGENTMEMORY_URL", url);
+    vi.stubEnv("CLAUDE_PLUGIN_OPTION_AGENTMEMORY_SECRET", secret);
+  }
+
+  it("uses the server URL and secret entered in the plugin settings", () => {
+    withPluginOptions("https://memory.example.test", "plugin-secret");
+    const settings = selectiveSettings();
+    expect(settings.url).toBe("https://memory.example.test");
+    expect(settings.secret).toBe("plugin-secret");
+  });
+
+  it("resolves the same endpoint as the capture hooks", async () => {
+    withPluginOptions("https://memory.example.test", "plugin-secret");
+    const { resolveHookEndpoint } = await import("../src/hooks/_endpoint.js");
+    const endpoint = resolveHookEndpoint();
+    const settings = selectiveSettings();
+    expect({ url: settings.url, secret: settings.secret }).toEqual({ url: endpoint.url, secret: endpoint.secret });
+  });
+});

@@ -190,11 +190,11 @@ function selectiveSettings() {
 	try {
 		local = JSON.parse(readFileSync(join(homedir(), ".config", "agentmemory", "selective-context.json"), "utf8"));
 	} catch {}
-	const url = process.env.AGENTMEMORY_URL || local?.url || "http://localhost:3111";
+	const url = hookSetting("AGENTMEMORY_URL") || local?.url || "http://localhost:3111";
 	return {
 		enabled: process.env.AGENTMEMORY_SELECTIVE_CONTEXT_INJECT !== void 0 ? process.env.AGENTMEMORY_SELECTIVE_CONTEXT_INJECT === "true" : local?.enabled === true,
 		url,
-		secret: process.env.AGENTMEMORY_SECRET || local?.secret || resolveClientSecret(url),
+		secret: hookSetting("AGENTMEMORY_SECRET") || local?.secret || resolveSettingSecret(url),
 		selectiveSecret: process.env.AGENTMEMORY_SELECTIVE_CONTEXT_SECRET || local?.selectiveSecret || "",
 		owner: local?.owner
 	};

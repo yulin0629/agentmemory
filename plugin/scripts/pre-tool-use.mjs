@@ -93,26 +93,6 @@ function canonicalSecretPath() {
 	return join(homedir(), ".agentmemory", "secret");
 }
 //#endregion
-//#region src/hooks/_selective-settings.ts
-function selectiveSettings() {
-	let local = {};
-	try {
-		local = JSON.parse(readFileSync(join(homedir(), ".config", "agentmemory", "selective-context.json"), "utf8"));
-	} catch {}
-	const url = process.env.AGENTMEMORY_URL || local?.url || "http://localhost:3111";
-	return {
-		enabled: process.env.AGENTMEMORY_SELECTIVE_CONTEXT_INJECT !== void 0 ? process.env.AGENTMEMORY_SELECTIVE_CONTEXT_INJECT === "true" : local?.enabled === true,
-		url,
-		secret: process.env.AGENTMEMORY_SECRET || local?.secret || resolveClientSecret(url),
-		selectiveSecret: process.env.AGENTMEMORY_SELECTIVE_CONTEXT_SECRET || local?.selectiveSecret || "",
-		owner: local?.owner
-	};
-}
-function sharedSelectiveRecall() {
-	const settings = selectiveSettings();
-	return settings.enabled && settings.owner === "agent-hooks";
-}
-//#endregion
 //#region src/hooks/_endpoint.ts
 const OPTION_PREFIX = "CLAUDE_PLUGIN_OPTION_";
 const DEFAULT_URL = "http://localhost:3111";
@@ -165,6 +145,26 @@ function hookAuthHeaders(endpoint) {
 	const h = { "Content-Type": "application/json" };
 	if (endpoint.secret) h["Authorization"] = `Bearer ${endpoint.secret}`;
 	return h;
+}
+//#endregion
+//#region src/hooks/_selective-settings.ts
+function selectiveSettings() {
+	let local = {};
+	try {
+		local = JSON.parse(readFileSync(join(homedir(), ".config", "agentmemory", "selective-context.json"), "utf8"));
+	} catch {}
+	const url = hookSetting("AGENTMEMORY_URL") || local?.url || "http://localhost:3111";
+	return {
+		enabled: process.env.AGENTMEMORY_SELECTIVE_CONTEXT_INJECT !== void 0 ? process.env.AGENTMEMORY_SELECTIVE_CONTEXT_INJECT === "true" : local?.enabled === true,
+		url,
+		secret: hookSetting("AGENTMEMORY_SECRET") || local?.secret || resolveSettingSecret(url),
+		selectiveSecret: process.env.AGENTMEMORY_SELECTIVE_CONTEXT_SECRET || local?.selectiveSecret || "",
+		owner: local?.owner
+	};
+}
+function sharedSelectiveRecall() {
+	const settings = selectiveSettings();
+	return settings.enabled && settings.owner === "agent-hooks";
 }
 //#endregion
 //#region src/hooks/_project.ts
