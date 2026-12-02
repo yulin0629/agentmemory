@@ -251,6 +251,7 @@ describe("remote MCP memory_save", () => {
     ["blank content", { content: "   " }, "content is required"],
     ["object project", { content: "ok", project: { name: "x" } }, "project must be a string"],
     ["object concepts", { content: "ok", concepts: { a: 1 } }, "concepts must be"],
+    ["concepts array with a non-string", { content: "ok", concepts: ["deploy", 42] }, "concepts must be"],
   ])("rejects %s before storing anything", async (_label, args, message) => {
     const { save, memories, rememberCalls } = setup(true, true);
     const result = await save(args, { "x-agentmemory-mcp-client": "claude-web" });

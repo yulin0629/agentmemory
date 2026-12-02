@@ -129,7 +129,11 @@ function remoteMemoryPayload(
       return { error: `${field} must be a string` };
     }
   }
-  if (args.concepts !== undefined && typeof args.concepts !== "string" && !Array.isArray(args.concepts)) {
+  const conceptsOk =
+    args.concepts === undefined ||
+    typeof args.concepts === "string" ||
+    (Array.isArray(args.concepts) && args.concepts.every((concept) => typeof concept === "string"));
+  if (!conceptsOk) {
     return { error: "concepts must be a comma-separated string or an array of strings" };
   }
   const type = args.type ?? "fact";
