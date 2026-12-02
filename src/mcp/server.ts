@@ -4,7 +4,7 @@ import type { StateKV } from "../state/kv.js";
 import { collectAll } from "../state/kv.js";
 import { KV } from "../state/schema.js";
 import type { SessionSummary, Memory, Session } from "../types.js";
-import { getAllTools, getVisibleTools } from "./tools-registry.js";
+import { getAllTools, getVisibleTools, type McpToolDef } from "./tools-registry.js";
 import { parseSearchExpansionIds } from "./search-arguments.js";
 import { parseSessionArguments } from "./session-arguments.js";
 import { isSearchLayer } from "../state/search-layer.js";
@@ -35,9 +35,15 @@ const REMOTE_MCP_TOOL_NAMES = new Set([
 
 const REMOTE_MCP_LESSON_SAVE = "memory_lesson_save";
 
+const REMOTE_MCP_MEMORY_SAVE = "memory_save";
+
 const REMOTE_MCP_CLIENT_TAG = /^[a-z0-9][a-z0-9-]{0,31}$/;
 
 const REMOTE_LESSON_LIMITS = { content: 10_000, context: 2_000, project: 200, tags: 500 };
+
+const REMOTE_MEMORY_LIMITS = { content: 10_000, concepts: 500, project: 200, agentId: 128 };
+
+const REMOTE_MEMORY_TYPES = ["pattern", "preference", "architecture", "bug", "workflow", "fact"];
 
 const REMOTE_MCP_PROTOCOL_VERSIONS = [
   "2026-07-28",
@@ -47,19 +53,36 @@ const REMOTE_MCP_PROTOCOL_VERSIONS = [
   "2024-11-05",
 ];
 
-function remoteMcpTools(allowLessonSave: boolean) {
+function remoteWriteTools(allowLessonSave: boolean, allowMemorySave: boolean): Set<string> {
+  const names = new Set<string>();
+  if (allowLessonSave) names.add(REMOTE_MCP_LESSON_SAVE);
+  if (allowMemorySave) names.add(REMOTE_MCP_MEMORY_SAVE);
+  return names;
+}
+
+function remoteMemorySaveTool(tool: McpToolDef): McpToolDef {
+  const { files: _files, ...properties } = tool.inputSchema.properties;
+  return {
+    ...tool,
+    inputSchema: {
+      ...tool.inputSchema,
+      properties: {
+        ...properties,
+        type: { ...properties.type, enum: [...REMOTE_MEMORY_TYPES] },
+      },
+    },
+  };
+}
+
+function remoteMcpTools(writeTools: Set<string>) {
   return getAllTools()
-    .filter(
-      (tool) =>
-        REMOTE_MCP_TOOL_NAMES.has(tool.name) ||
-        (allowLessonSave && tool.name === REMOTE_MCP_LESSON_SAVE),
-    )
+    .filter((tool) => REMOTE_MCP_TOOL_NAMES.has(tool.name) || writeTools.has(tool.name))
     .map((tool) => ({
-      ...tool,
+      ...(tool.name === REMOTE_MCP_MEMORY_SAVE ? remoteMemorySaveTool(tool) : tool),
       annotations: {
-        readOnlyHint: tool.name !== REMOTE_MCP_LESSON_SAVE,
+        readOnlyHint: !writeTools.has(tool.name),
         destructiveHint: false,
-        idempotentHint: tool.name !== REMOTE_MCP_LESSON_SAVE,
+        idempotentHint: !writeTools.has(tool.name),
         openWorldHint: false,
       },
     }));
@@ -75,17 +98,75 @@ function remoteLessonTooLarge(args: Record<string, unknown>): string | undefined
   return undefined;
 }
 
+function remoteMcpClient(headers: Record<string, unknown> | undefined): string | undefined {
+  const client =
+    headers?.["x-agentmemory-mcp-client"] ?? headers?.["X-AgentMemory-MCP-Client"];
+  return typeof client === "string" && REMOTE_MCP_CLIENT_TAG.test(client) ? client : undefined;
+}
+
 function remoteLessonTags(
   tags: unknown,
   headers: Record<string, unknown> | undefined,
 ): string {
-  const client =
-    headers?.["x-agentmemory-mcp-client"] ?? headers?.["X-AgentMemory-MCP-Client"];
   const provenance = ["remote-mcp"];
-  if (typeof client === "string" && REMOTE_MCP_CLIENT_TAG.test(client)) {
-    provenance.push(client);
-  }
+  const client = remoteMcpClient(headers);
+  if (client) provenance.push(client);
   return [...new Set([...parseCsvList(tags), ...provenance])].join(",");
+}
+
+function remoteMemoryPayload(
+  args: Record<string, unknown>,
+  headers: Record<string, unknown> | undefined,
+): { error: string } | { payload: Record<string, unknown> } {
+  if (args.files !== undefined) {
+    return { error: "files is not accepted by the remote MCP: remote clients cannot know local file paths" };
+  }
+  if (typeof args.content !== "string" || !args.content.trim()) {
+    return { error: "content is required for memory_save" };
+  }
+  for (const field of ["project", "agentId"] as const) {
+    if (args[field] !== undefined && typeof args[field] !== "string") {
+      return { error: `${field} must be a string` };
+    }
+  }
+  const conceptsOk =
+    args.concepts === undefined ||
+    typeof args.concepts === "string" ||
+    (Array.isArray(args.concepts) && args.concepts.every((concept) => typeof concept === "string"));
+  if (!conceptsOk) {
+    return { error: "concepts must be a comma-separated string or an array of strings" };
+  }
+  const type = args.type ?? "fact";
+  if (typeof type !== "string" || !REMOTE_MEMORY_TYPES.includes(type)) {
+    return { error: `type must be one of: ${REMOTE_MEMORY_TYPES.join(", ")}` };
+  }
+  const concepts = parseCsvList(args.concepts);
+  const measured: Record<keyof typeof REMOTE_MEMORY_LIMITS, unknown> = {
+    content: args.content,
+    concepts: concepts.join(","),
+    project: args.project,
+    agentId: args.agentId,
+  };
+  for (const [field, max] of Object.entries(REMOTE_MEMORY_LIMITS)) {
+    const value = measured[field as keyof typeof REMOTE_MEMORY_LIMITS];
+    if (typeof value === "string" && value.length > max) {
+      return { error: `${field} exceeds ${max} characters` };
+    }
+  }
+  const project = asNonEmptyString(args.project);
+  const agentId = asNonEmptyString(args.agentId);
+  const client = remoteMcpClient(headers);
+  return {
+    payload: {
+      content: args.content,
+      type,
+      concepts,
+      files: [],
+      ...(project !== undefined && { project }),
+      ...(agentId !== undefined && { agentId }),
+      originDetail: client ? `remote-mcp:${client}` : "remote-mcp",
+    },
+  };
 }
 
 // MCP 2026-07-28 requires resultType on every result; earlier clients ignore it.
@@ -144,7 +225,9 @@ export function registerMcpEndpoints(
   secret?: string,
   remoteSecret?: string,
   remoteLessonSave = false,
+  remoteMemorySave = false,
 ): void {
+  const remoteWrites = remoteWriteTools(remoteLessonSave, remoteMemorySave);
   const slotsEnabled = isSlotsEnabled();
   sdk.registerFunction("mcp::tools::list",
     async (req: HttpRequest): Promise<McpResponse> => {
@@ -1988,7 +2071,7 @@ export function registerMcpEndpoints(
           return notification
             ? { status_code: 202, body: {} }
             : rpcResult(id, {
-                tools: remoteMcpTools(remoteLessonSave),
+                tools: remoteMcpTools(remoteWrites),
                 ttlMs: 60_000,
                 cacheScope: "private",
               });
@@ -2002,8 +2085,7 @@ export function registerMcpEndpoints(
           if (typeof name !== "string" || !name) {
             return rpcError(id, -32602, "Tool name is required");
           }
-          const lessonSave = remoteLessonSave && name === REMOTE_MCP_LESSON_SAVE;
-          if (!REMOTE_MCP_TOOL_NAMES.has(name) && !lessonSave) {
+          if (!REMOTE_MCP_TOOL_NAMES.has(name) && !remoteWrites.has(name)) {
             return rpcResult(id, {
               content: [
                 {
@@ -2021,6 +2103,23 @@ export function registerMcpEndpoints(
             !Array.isArray(params.arguments)
               ? (params.arguments as Record<string, unknown>)
               : {};
+          if (name === REMOTE_MCP_MEMORY_SAVE) {
+            const checked = remoteMemoryPayload(requestedArgs, req.headers);
+            if ("error" in checked) {
+              return rpcResult(id, { content: [{ type: "text", text: checked.error }], isError: true });
+            }
+            try {
+              const saved = await sdk.trigger({ function_id: "mem::remember", payload: checked.payload });
+              const failed = (saved as { success?: unknown } | null)?.success === false;
+              return rpcResult(id, {
+                content: [{ type: "text", text: JSON.stringify(saved) }],
+                ...(failed && { isError: true }),
+              });
+            } catch {
+              return rpcResult(id, { content: [{ type: "text", text: "Internal error" }], isError: true });
+            }
+          }
+          const lessonSave = name === REMOTE_MCP_LESSON_SAVE;
           const oversized = lessonSave ? remoteLessonTooLarge(requestedArgs) : undefined;
           if (oversized) {
             return rpcResult(id, { content: [{ type: "text", text: oversized }], isError: true });

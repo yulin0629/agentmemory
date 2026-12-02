@@ -292,6 +292,7 @@ async function main() {
   const selectiveSecret = secret || selectiveContext.secret;
   const remoteMcpSecret = getEnvVar("AGENTMEMORY_MCP_BEARER_TOKEN");
   const remoteMcpLessonSave = getEnvVar("AGENTMEMORY_MCP_REMOTE_LESSON_SAVE") === "true";
+  const remoteMcpMemorySave = getEnvVar("AGENTMEMORY_MCP_REMOTE_MEMORY_SAVE") === "true";
   const metricsStore = new MetricsStore(kv);
   const dedupMap = new DedupMap();
 
@@ -491,7 +492,7 @@ async function main() {
   registerEventTriggers(sdk, kv);
   registerViewerStreamTriggers(sdk, kv, { secret, metricsStore, provider });
   registerViewerSse(sdk);
-  registerMcpEndpoints(sdk, kv, secret, remoteMcpSecret, remoteMcpLessonSave);
+  registerMcpEndpoints(sdk, kv, secret, remoteMcpSecret, remoteMcpLessonSave, remoteMcpMemorySave);
 
   const healthMonitor = registerHealthMonitor(sdk, kv);
 

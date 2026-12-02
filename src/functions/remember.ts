@@ -42,6 +42,7 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
       agentId?: string;
       project?: string;
       mirrorOwner?: string;
+      originDetail?: string;
     }) => {
       if (
         !data.content ||
@@ -182,7 +183,13 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
             (id): id is string => typeof id === "string" && id.length > 0,
           ),
           isLatest: true,
-          origin: { channel: "agent", capturedAt: now },
+          origin: {
+            channel: "agent",
+            ...(typeof data.originDetail === "string" && data.originDetail
+              ? { detail: data.originDetail.slice(0, 64) }
+              : {}),
+            capturedAt: now,
+          },
           ...(callAgentId ? { agentId: callAgentId } : {}),
           ...(project !== undefined && { project }),
           ...(data.mirrorOwner ? { mirrorOwner: data.mirrorOwner } : {}),
