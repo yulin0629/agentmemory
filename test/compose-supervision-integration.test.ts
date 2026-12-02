@@ -197,8 +197,8 @@ describe.skipIf(!engine || process.platform !== "linux" || process.env.AGENTMEMO
       expect(recovered.containers.agentmemory.pid).not.toBe(oldShell);
       // The case under test is a clean exit, which `on-failure` does not restart.
       expect(childLogs.get(child) ?? "").toMatch(/agentmemory exited successfully \(exit status: 0\)/);
-      expect((await fetch(`${base}/agentmemory/livez`)).status).toBe(200);
-      // The restarted worker must report health from its own samples, not stay "unknown".
+      // Compose reports ready before the new worker has registered its routes, so poll.
+      // The restarted worker must also report health from its own samples, not stay "unknown".
       const secret = readFileSync(join(project.data, "secret"), "utf8").trim();
       let health = 0;
       for (let i = 0; i < 100 && health !== 200; i++) {
