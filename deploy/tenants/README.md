@@ -26,16 +26,22 @@ After every deploy of the operator's own instance, run `am-tenant release <relea
 
 ## What a teammate does
 
-They get two values from `am-tenant add`:
+They get two values from `am-tenant add`: a URL (`https://am-<name>.<domain>`) and a secret.
 
-```sh
-AGENTMEMORY_URL=https://am-alice.<domain>
-AGENTMEMORY_SECRET=<their credential>
+Claude Code:
+
+```text
+/plugin marketplace add yulin0629/agentmemory
+/plugin install agentmemory@agentmemory
 ```
 
-Claude Code: `/plugin marketplace add rohitg00/agentmemory`, `/plugin install agentmemory`, then enter the URL and the secret in the plugin settings. Other agents: export both variables and run `agentmemory connect <agent>` (see the main README).
+Claude Code then asks for two settings (later: `/plugin configure agentmemory@agentmemory`). Enter the URL as "agentmemory server URL" and the secret as "agentmemory server secret", and restart Claude Code. They do not install or run a server.
 
-Verified on this host: the fork's own hook script (`session-start.mjs`) with these two variables writes to the tenant through HTTPS. Not yet verified: a teammate's fresh plugin install from the upstream marketplace against this fork's server.
+To check: ask Claude to save a fact with `memory_save`, then in a new session ask for it back. On the host, `am-tenant list` shows their session count rising.
+
+Other agents: export `AGENTMEMORY_URL` and `AGENTMEMORY_SECRET` and run `agentmemory connect <agent>` (see the main README).
+
+Verified on 2026-12-02 with Claude Code 2.1.334 in an empty home directory: install from the marketplace, the two settings, prompt and tool capture, `memory_save` and `memory_smart_search` in a later session all reached the tenant, and nothing reached a local server. Not verified: Codex and other agents against a tenant.
 
 ## How it works
 

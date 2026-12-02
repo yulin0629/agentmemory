@@ -207,6 +207,27 @@ def remove_dns(cfg, name):
             cf("DELETE", f"/zones/{cfg['zone_id']}/dns_records/{r['id']}")
 
 
+def wait_public_dns(host, seconds=90):
+    """Wait until a public resolver answers for host. Return False on timeout.
+
+    A client that looks the name up before it is visible caches "no such name" for up to
+    half an hour, so the invite is held back until the record resolves.
+    """
+    import time
+    url = f"https://cloudflare-dns.com/dns-query?name={host}&type=A"
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        try:
+            req = urllib.request.Request(url, headers={"Accept": "application/dns-json"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                if json.loads(r.read()).get("Answer"):
+                    return True
+        except Exception:
+            pass
+        time.sleep(3)
+    return False
+
+
 def mem_available_mb():
     for line in open("/proc/meminfo"):
         if line.startswith("MemAvailable:"):
@@ -436,6 +457,9 @@ def cmd_add(args):
         reg["tenants"].append({"name": name, "slot": free[0]})
         save_registry(reg)
     apply(reg)
+    cfg = load_config()
+    if cfg.get("tunnel_id") and not wait_public_dns(hostname(cfg, name)):
+        print(f"note: {hostname(cfg, name)} does not resolve publicly yet; wait a few minutes before handing out the invite")
     cmd_invite(args)
 
 
