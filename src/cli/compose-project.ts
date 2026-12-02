@@ -118,7 +118,7 @@ function stateSaveInterval(value: string | undefined): number {
 
 // The agentmemory worker handles SIGTERM by flushing and exiting 0, so `on-failure`
 // leaves it down after earlyoom or any other outside SIGTERM while the engine stays up.
-export const AGENTMEMORY_WORKER_RESTART_CONDITION = "always";
+export const APP_WORKER_RESTART_CONDITION = "always";
 
 function restartPolicyLines(indent: string, enabled: boolean, condition = "on-failure"): string[] {
   if (!enabled) return [`${indent}restart: no`];
@@ -363,7 +363,7 @@ export function renderWorkerCompose(options: ComposeProjectOptions): string {
     "    start_after: [state, http]",
     `    startup_timeout: ${startupSeconds}s`,
     "    config_name: agentmemory",
-    ...restartPolicyLines("    ", restartEnabled, AGENTMEMORY_WORKER_RESTART_CONDITION),
+    ...restartPolicyLines("    ", restartEnabled, APP_WORKER_RESTART_CONDITION),
     "    scripts:",
     `      run: ${yamlString(windows ? windowsNodeRun(options.nodeBin) : shellCommand(options.nodeBin, ["dist/index.mjs"]))}`,
   );

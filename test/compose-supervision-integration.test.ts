@@ -4,7 +4,7 @@ import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { III_PINNED_VERSION } from "../src/version.js";
-import { AGENTMEMORY_WORKER_RESTART_CONDITION, COMPOSE_WORKER_VERSIONS } from "../src/cli/compose-project.js";
+import { APP_WORKER_RESTART_CONDITION, COMPOSE_WORKER_VERSIONS } from "../src/cli/compose-project.js";
 import { composeCall } from "../src/cli/compose-control.js";
 import { afterAll, describe, expect, it } from "vitest";
 
@@ -88,13 +88,19 @@ function start(project: { compose: string; namespace: string; data: string }): C
 }
 const STATE_RESTART = "{ condition: on-failure, delay: 500ms, max_delay: 1s, max_attempts: 5, window: 60s }";
 // The app worker uses the condition the CLI writes into the real compose file.
-const APP_RESTART = `{ condition: ${AGENTMEMORY_WORKER_RESTART_CONDITION}, delay: 500ms, max_delay: 1s, max_attempts: 5, window: 60s }`;
+const APP_RESTART = `{ condition: ${APP_WORKER_RESTART_CONDITION}, delay: 500ms, max_delay: 1s, max_attempts: 5, window: 60s }`;
 // Compose records the `sh` that runs the worker; the node process is its child.
 function nodeWorkerPid(shellPid: number): number {
   const result = spawnSync("pgrep", ["-P", String(shellPid), "-f", "dist/index.mjs"], { encoding: "utf8" });
   const pid = Number(result.stdout.trim().split("\n")[0]);
   if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error(`no node worker under pid ${shellPid}: ${result.stdout}${result.stderr}`);
   return pid;
+}
+// The worker installs its SIGTERM handler at the end of boot. Before that a SIGTERM kills it
+// with status 143, which `on-failure` also restarts and which is not the case under test.
+function catchesSigterm(pid: number): boolean {
+  const mask = /^SigCgt:\s*([0-9a-f]+)/m.exec(readFileSync(`/proc/${pid}/status`, "utf8"))?.[1];
+  return mask !== undefined && (BigInt(`0x${mask}`) & (1n << 14n)) !== 0n;
 }
 function alive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch { return false; }
@@ -170,10 +176,15 @@ describe.skipIf(!engine || process.platform !== "linux" || process.env.AGENTMEMO
       const ready = await waitFor(project, (s) => s.containers?.agentmemory?.status === "ready");
       const oldShell = ready.containers.agentmemory.pid;
       const base = `http://127.0.0.1:${project.rest}`;
+      const oldNode = nodeWorkerPid(oldShell);
+      for (let i = 0; i < 600 && !catchesSigterm(oldNode); i++) await sleep(100);
+      expect(catchesSigterm(oldNode)).toBe(true);
       expect((await fetch(`${base}/agentmemory/livez`)).status).toBe(200);
-      process.kill(nodeWorkerPid(oldShell), "SIGTERM");
+      process.kill(oldNode, "SIGTERM");
       const recovered = await waitFor(project, (s) => s.containers?.agentmemory?.status === "ready" && s.containers.agentmemory.pid !== oldShell, 60_000);
       expect(recovered.containers.agentmemory.pid).not.toBe(oldShell);
+      // The case under test is a clean exit, which `on-failure` does not restart.
+      expect(childLogs.get(child) ?? "").toMatch(/agentmemory exited successfully \(exit status: 0\)/);
       expect((await fetch(`${base}/agentmemory/livez`)).status).toBe(200);
       // The restarted worker must report health from its own samples, not stay "unknown".
       const secret = readFileSync(join(project.data, "secret"), "utf8").trim();

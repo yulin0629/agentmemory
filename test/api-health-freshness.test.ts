@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { registerApiTriggers } from "../src/triggers/api.js";
+import { WORKER_INSTANCE_ID } from "../src/health/monitor.js";
 
 function health(latest: unknown) {
   const handlers = new Map<string, (data: any) => Promise<any>>();
@@ -12,7 +13,8 @@ function health(latest: unknown) {
   registerApiTriggers(sdk as never, kv as never);
   return handlers.get("api::health")!({ headers: {} });
 }
-const snapshot = (sampledAt: number | undefined, status = "healthy") => ({ status, alerts: [], sampledAt });
+const snapshot = (sampledAt: number | undefined, status = "healthy", workerInstanceId: string = WORKER_INSTANCE_ID) =>
+  ({ status, alerts: [], sampledAt, workerInstanceId });
 
 describe("GET /agentmemory/health snapshot freshness", () => {
   it("answers 200 for a snapshot this worker just took", async () => {
@@ -33,10 +35,14 @@ describe("GET /agentmemory/health snapshot freshness", () => {
     expect(result.body.status).toBe("unknown");
   });
 
-  it("answers 503 for a recent snapshot that an earlier worker process left behind", async () => {
-    const beforeThisProcess = Date.now() - Math.ceil(process.uptime() * 1000) - 5_000;
-    expect(Date.now() - beforeThisProcess).toBeLessThan(90_000);
-    const result = await health(snapshot(beforeThisProcess));
+  it("answers 503 for a recent snapshot that another worker process left behind", async () => {
+    const result = await health(snapshot(Date.now(), "healthy", "another-worker"));
+    expect(result.status_code).toBe(503);
+    expect(result.body.status).toBe("unknown");
+  });
+
+  it("answers 503 for a snapshot dated in the future", async () => {
+    const result = await health(snapshot(Date.now() + 5 * 60_000));
     expect(result.status_code).toBe(503);
   });
 

@@ -293,6 +293,8 @@ export interface FunctionMetrics {
 export interface HealthSnapshot {
   /** Epoch ms when the worker took this snapshot. Absent on snapshots stored by older releases. */
   sampledAt?: number;
+  /** Identifies the worker process that took this snapshot. */
+  workerInstanceId?: string;
   connectionState: string;
   workers: Array<{
     id: string;
