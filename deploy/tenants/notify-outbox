@@ -1,0 +1,12 @@
+#!/bin/sh
+# Stand-in for the fleet's `notify` on a tenant host that cannot reach the fleet.
+# Install as the operator's ~/.local/bin/notify. It only records the call;
+# `am-tenant-remote check-relay` on the fleet host reads the record and calls the real notify.
+#   notify act <key> <text>     notify ok <key>
+set -eu
+[ $# -ge 2 ] || { echo "usage: notify act <key> <text> | notify ok <key>" >&2; exit 2; }
+case $1 in act|ok) ;; *) echo "notify-outbox: only act and ok are relayed" >&2; exit 2 ;; esac
+dir="$HOME/.local/state"
+mkdir -p "$dir"
+text=$(printf '%s' "${3:-}" | tr '\n\t' '  ')
+flock "$dir/notify-outbox.lock" sh -c 'printf "%s\t%s\t%s\n" "$1" "$2" "$3" >> "$4"' sh "$1" "$2" "$text" "$dir/notify-outbox.tsv"

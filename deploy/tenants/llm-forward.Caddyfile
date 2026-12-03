@@ -1,0 +1,14 @@
+# For a tenant host where the LLM pool is not on loopback. Tenants may only open loopback
+# connections, so this forwards 127.0.0.1:18662 to the pool's public address.
+# Install as /etc/caddy/Caddyfile, replace the upstream, then: systemctl enable --now caddy
+{
+	admin off
+	auto_https off
+}
+http://127.0.0.1:18662 {
+	bind 127.0.0.1
+	reverse_proxy https://LLM-POOL-HOSTNAME {
+		header_up Host {upstream_hostport}
+		flush_interval -1
+	}
+}

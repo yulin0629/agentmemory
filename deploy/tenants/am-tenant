@@ -38,8 +38,9 @@ RESERVE_MB = 4096           # free memory that must remain after admitting one m
 DISK_WARN_MB = 3072         # per-tenant data size that `check` reports
 SHARED_LOOPBACK_PORTS = (53, 18662)   # DNS over TCP, LLM pool (sub2api)
 NAME_RE = re.compile(r"[a-z][a-z0-9-]{0,19}[a-z0-9]")   # a DNS label; use fullmatch
-BACKUP_REMOTE = "oci:agentmemory-backup/tenants"
-RCLONE = str(pathlib.Path.home() / ".local/share/mise/shims/rclone")
+BACKUP_REMOTE = "oci:agentmemory-backup/tenants"   # default; config.json "backup_remote" overrides it
+_MISE_RCLONE = pathlib.Path.home() / ".local/share/mise/shims/rclone"   # not on the timer's PATH
+RCLONE = str(_MISE_RCLONE) if _MISE_RCLONE.exists() else "rclone"
 NOTIFY = str(pathlib.Path.home() / ".local/bin/notify")
 
 
@@ -164,6 +165,9 @@ _cf_auth = None
 def cf(method, path, body=None):
     """Call the Cloudflare API with the operator's management token. `{account}` in path is filled in."""
     global _cf_auth
+    if _cf_auth is None and os.environ.get("AM_TENANT_CF_TOKEN") and os.environ.get("AM_TENANT_CF_ACCOUNT"):
+        # Handed in for this run by am-tenant-remote, so the token is not stored on the tenant host.
+        _cf_auth = (os.environ["AM_TENANT_CF_TOKEN"], os.environ["AM_TENANT_CF_ACCOUNT"])
     if _cf_auth is None:
         # The tokens live in zsh secret files that only interactive shells load.
         out = run("zsh", "-c", "source ~/.zsh/secrets-cloudflare.zsh; source ~/.zsh/secrets-cloudflare-hermes.zsh; "
@@ -608,6 +612,7 @@ def cmd_tunnel_init(args):
 def cmd_backup(args):
     """Stop each tenant briefly, archive its home, upload it, start it again."""
     reg = load_registry()
+    remote = load_config().get("backup_remote", BACKUP_REMOTE)
     stamp = datetime.date.today().isoformat()
     failed = []
     for t in reg["tenants"]:
@@ -622,8 +627,8 @@ def cmd_backup(args):
             finally:
                 sudo("systemctl", "start", lay["unit"])
             sudo("chown", f"{os.getuid()}:{os.getgid()}", str(archive))
-            run(RCLONE, "copy", str(archive), f"{BACKUP_REMOTE}/{t['name']}/")
-            run(RCLONE, "delete", "--min-age", "30d", f"{BACKUP_REMOTE}/{t['name']}/")
+            run(RCLONE, "copy", str(archive), f"{remote}/{t['name']}/")
+            run(RCLONE, "delete", "--min-age", "30d", f"{remote}/{t['name']}/")
             print(f"{t['name']}: uploaded {archive.name} ({archive.stat().st_size // 2**20} MB)")
         except Fail as e:
             failed.append(f"{t['name']}: {e}")

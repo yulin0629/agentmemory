@@ -24,6 +24,27 @@ First install on a host: `deploy/tenants/am-tenant release <release-dir> --iii <
 
 After every deploy of the operator's own instance, run `am-tenant release <release-dir>` so tenants run the same release. Pass `--iii`, `--state-worker` and `--http-worker` when the release pins new versions.
 
+## Tenants on another machine
+
+Use this when the tenants run on a machine that must hold no fleet credentials. `am-tenant-remote` is installed on the fleet host as `am-tenant`, so every operator command above is still typed on the fleet host. It reaches the tenant host through the command prefix `TENANT_HOST_SH` in `~/.config/agentmemory/tenant-host.env` (for example `ssh user@mac limactl shell --workdir / vm`).
+
+| Need | How it is met |
+| --- | --- |
+| Cloudflare token for `add`, `remove`, `apply`, `tunnel-init` | Read on the fleet host and handed over through stdin for that run. It is not stored on the tenant host. |
+| `release <dir>` | Ships the release directory, any `--iii`/`--state-worker`/`--http-worker` binaries and the tool from the fleet host's copy of this directory. To update only the tool, run it again with the current release directory. |
+| `notify` | On the tenant host the operator's `~/.local/bin/notify` is `notify-outbox`, which only records calls. `am-tenant-remote-check.timer` (every 10 minutes) runs `check` there and passes the last state of each key to the real `notify`. |
+| Host or network down | The same timer reports `am-tenant-host` when the tenant host does not answer, and `am-tenant-public-<name>` when a tenant does not answer on its public hostname. |
+| Backups | `config.json` on the tenant host sets `"backup_remote": "/var/backups/am-tenants"`. `am-tenant-remote-backup.timer` fetches the archives of the last two days, uploads them to `oci:agentmemory-backup/tenants/<name>/` and deletes that tenant's uploads older than 30 days. |
+| LLM pool | Tenants may only open loopback connections, so `llm-forward.Caddyfile` forwards `127.0.0.1:18662` to the pool's public address. |
+
+Tenant host setup: Ubuntu with systemd; packages `nodejs` 22 (at `/usr/bin/node`), `nftables`, `caddy`, `rclone`; `cloudflared` at `/usr/local/bin`; an operator account with passwordless `sudo`; `notify-outbox` as its `~/.local/bin/notify`; `/var/backups/am-tenants` owned by it (mode 700); `/etc/agentmemory-tenants/` with `config.json`, `tunnel.json`, `tenants.json` and `tenant.env`. Then run `release` from the fleet host.
+
+Fleet host setup: copy this directory to `/opt/agentmemory/tenants`, link `/usr/local/bin/am-tenant` to `am-tenant-remote` there, and install the four `am-tenant-remote-*` units with `@OPERATOR@` and `@OPERATOR_HOME@` filled in. Only one host may run the tunnel: stop `agentmemory-tenants-tunnel.service` on the old host before `apply` on the new one.
+
+Nothing reports a problem while the fleet host itself is down.
+
+Verified on 2026-12-03 with a Lima VM (Ubuntu 24.04, arm64) on a Mac: `add` with DNS, the checks in "How it works" between two tenants, capture, compression and `memory_save`/`memory_smart_search` from the Claude Code plugin, a VM stop and start, `backup` through to the bucket, relayed notices for a stopped tenant, and an unreachable host. Not verified: a power loss or macOS restart of the Mac.
+
 ## What a teammate does
 
 They get two values from `am-tenant add`: a URL (`https://am-<name>.<domain>`) and a secret.

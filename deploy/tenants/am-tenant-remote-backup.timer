@@ -1,0 +1,9 @@
+[Unit]
+Description=Fetch tenant archives one hour after the tenant host writes them
+
+[Timer]
+OnCalendar=*-*-* 20:43:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,12 @@
+[Unit]
+Description=Check the remote agentmemory tenant host, relay its notices, probe tenants from outside
+
+[Service]
+Type=oneshot
+User=@OPERATOR@
+Environment=HOME=@OPERATOR_HOME@
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/opt/agentmemory/tenants/am-tenant-remote check-relay
+# exit 1 means the host could not be reached and that was reported through notify.
+SuccessExitStatus=1
+TimeoutStartSec=420

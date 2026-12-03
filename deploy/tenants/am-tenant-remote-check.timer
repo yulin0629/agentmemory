@@ -1,0 +1,9 @@
+[Unit]
+Description=Check the remote agentmemory tenant host
+
+[Timer]
+OnCalendar=*:5/10
+Persistent=true
+
+[Install]
+WantedBy=timers.target

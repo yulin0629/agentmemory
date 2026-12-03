@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Operate a tenant host from the fleet host, when the tenants run on a machine that holds no fleet credentials.
+
+Installed on the fleet host as `am-tenant`. Ordinary commands (add, remove, list, ...) run on the
+tenant host. Three things stay on the fleet host and are handed over per run:
+
+  add / remove / apply / tunnel-init   the Cloudflare token, through stdin, never stored remotely
+  release <dir> [...]                  the release directory, binaries and this directory's tool
+  check-relay / backup-relay           timers: relay notify calls, probe from outside, upload archives
+
+The tenant host is reached with the command prefix in ~/.config/agentmemory/tenant-host.env:
+  TENANT_HOST_SH="ssh -o BatchMode=yes user@host [limactl shell --workdir / vm]"
+See README.md in this directory.
+"""
+import json
+import os
+import pathlib
+import shlex
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.error
+import urllib.request
+
+HERE = pathlib.Path(__file__).resolve().parent
+HOST_ENV = pathlib.Path.home() / ".config/agentmemory/tenant-host.env"
+NOTIFY = str(pathlib.Path.home() / ".local/bin/notify")
+RCLONE = str(pathlib.Path.home() / ".local/share/mise/shims/rclone")
+UPLOAD_REMOTE = "oci:agentmemory-backup/tenants"
+NEEDS_CLOUDFLARE = {"add", "remove", "apply", "tunnel-init"}
+OUTBOX = "$HOME/.local/state/notify-outbox"
+TOOL_FILES = ("am-tenant", "start-compose.sh", "agentmemory-tenant@.service", "agentmemory-tenants-firewall.service",
+              "agentmemory-tenants-tunnel.service", "am-tenant-check.service", "am-tenant-check.timer",
+              "am-tenant-backup.service", "am-tenant-backup.timer")
+
+
+class Fail(Exception):
+    pass
+
+
+def host_prefix():
+    if not HOST_ENV.exists():
+        raise Fail(f"{HOST_ENV} is missing; it must set TENANT_HOST_SH")
+    out = subprocess.run(["bash", "-c", f'. {shlex.quote(str(HOST_ENV))}; printf %s "$TENANT_HOST_SH"'],
+                         text=True, capture_output=True).stdout
+    if not out.strip():
+        raise Fail(f"{HOST_ENV} does not set TENANT_HOST_SH")
+    return shlex.split(out)
+
+
+def remote(script, **kw):
+    """Run a shell script on the tenant host. The prefix's own shell and the guest shell each parse once."""
+    return subprocess.run(host_prefix() + ["bash", "-c", shlex.quote(script)], **kw)
+
+
+def cloudflare_lines():
+    out = subprocess.run(["zsh", "-c", "source ~/.zsh/secrets-cloudflare.zsh; source ~/.zsh/secrets-cloudflare-hermes.zsh; "
+                          "print -r -- $CLOUDFLARE_HERMES_API_TOKEN; print -r -- $CLOUDFLARE_ACCOUNT_ID"],
+                         text=True, capture_output=True).stdout
+    if len([line for line in out.split("\n") if line]) < 2:
+        raise Fail("Cloudflare token or account id not found in ~/.zsh/secrets-cloudflare*.zsh")
+    return out
+
+
+def notify(*args):
+    r = subprocess.run([NOTIFY, *args])
+    if r.returncode != 0:
+        print(f"am-tenant-remote: notify {args[0]} {args[1]} -> exit {r.returncode}", file=sys.stderr)
+    return r.returncode == 0
+
+
+# ---------- commands ----------
+
+def passthrough(argv):
+    cmd = "am-tenant " + " ".join(shlex.quote(a) for a in argv)
+    if argv and argv[0] in NEEDS_CLOUDFLARE:
+        cmd = ("IFS= read -r AM_TENANT_CF_TOKEN; IFS= read -r AM_TENANT_CF_ACCOUNT; "
+               "export AM_TENANT_CF_TOKEN AM_TENANT_CF_ACCOUNT; " + cmd)
+        return remote(cmd, input=cloudflare_lines(), text=True).returncode
+    return remote(cmd).returncode
+
+
+def release(argv):
+    """Ship the release, any new binaries and this directory's tool; install them with the shipped tool."""
+    import argparse
+    p = argparse.ArgumentParser(prog="am-tenant release")
+    p.add_argument("dir")
+    p.add_argument("--name")
+    for opt in ("--iii", "--state-worker", "--http-worker"):
+        p.add_argument(opt)
+    a = p.parse_args(argv)
+    src = pathlib.Path(a.dir).resolve()
+    if not (src / "dist/cli.mjs").exists():
+        raise Fail(f"{src} is not a release directory (no dist/cli.mjs)")
+    name = a.name or src.parent.name
+    # The inner directory is named after the release: am-tenant derives nothing from it, but errors show it.
+    remote_cmd = ['d=$(mktemp -d /var/tmp/am-release.XXXXXX) && tar -x -C "$d" && "$d/tool/am-tenant" release "$d/release"',
+                  "--name", shlex.quote(name)]
+    binaries = {"iii": a.iii, "state-worker": a.state_worker, "http-worker": a.http_worker}
+    for opt, path in binaries.items():
+        if path:
+            remote_cmd += [f"--{opt}", f'"$d/{opt}"']
+    script = " ".join(remote_cmd) + '; rc=$?; rm -rf "$d"; exit $rc'
+    proc = subprocess.Popen(host_prefix() + ["bash", "-c", shlex.quote(script)], stdin=subprocess.PIPE)
+    try:
+        with tarfile.open(fileobj=proc.stdin, mode="w|") as tar:
+            tar.add(src, arcname="release")
+            for opt, path in binaries.items():
+                if path:
+                    tar.add(path, arcname=opt)
+            for f in TOOL_FILES:
+                tar.add(HERE / f, arcname=f"tool/{f}")
+    except BrokenPipeError:
+        pass   # the remote side failed first; its exit code and message say why
+    finally:
+        proc.stdin.close()
+    return proc.wait()
+
+
+def public_probe(host):
+    """None when the tenant answers through the tunnel (it refuses a request without its secret), else why not."""
+    try:
+        # Cloudflare refuses urllib's default User-Agent with 403 before the request reaches the tunnel.
+        urllib.request.urlopen(urllib.request.Request(f"https://{host}/agentmemory/sessions",
+                                                      headers={"User-Agent": "am-tenant-remote"}), timeout=20)
+        return "answered without a credential"
+    except urllib.error.HTTPError as e:
+        return None if e.code == 401 else f"HTTP {e.code}"
+    except Exception as e:
+        return f"{type(e).__name__}: {e}"
+
+
+def check_relay(argv):
+    """Run the tenant host's check, relay what it told notify, and probe each tenant from outside."""
+    script = ("am-tenant check --notify >/dev/null 2>&1; echo \"CHECK $?\"; "
+              "echo \"TIMER $(systemctl is-active am-tenant-backup.timer)\"; "
+              "echo \"REGISTRY $(sudo -n cat /etc/agentmemory-tenants/tenants.json | tr -d '\\n')\"; "
+              "echo \"CONFIG $(sudo -n cat /etc/agentmemory-tenants/config.json | tr -d '\\n')\"; "
+              f"touch {OUTBOX}.tsv; flock {OUTBOX}.lock sed 's/^/NOTE /' {OUTBOX}.tsv")
+    try:
+        r = remote(script, text=True, capture_output=True, timeout=300)
+        lines = r.stdout.split("\n")
+        first = {l.split(" ", 1)[0]: l.split(" ", 1)[1] for l in reversed(lines) if " " in l and not l.startswith("NOTE ")}
+        if r.returncode != 0:
+            raise Fail(r.stderr.strip()[-300:] or f"exit {r.returncode}")
+        names = [t["name"] for t in json.loads(first["REGISTRY"])["tenants"]]
+        domain = json.loads(first["CONFIG"]).get("domain")
+        first["CHECK"], first["TIMER"]
+    except (Fail, subprocess.TimeoutExpired, KeyError, ValueError) as e:
+        notify("act", "am-tenant-host", "Agent Memory 租戶主機連不上或回應不完整（iMac、VM 或辦公室網路）："
+               f"{type(e).__name__}: {str(e)[-300:]}")
+        return 1
+    notify("ok", "am-tenant-host")
+    problems = []
+    if first["CHECK"] not in ("0", "3"):   # 3 = problems found and already written to the outbox
+        problems.append(f"am-tenant check exited {first['CHECK']}")
+    if first["TIMER"] != "active":
+        problems.append(f"am-tenant-backup.timer is {first['TIMER']}")
+    notify("act", "am-tenant-host-jobs", "Agent Memory 租戶主機的排程異常：" + "；".join(problems)) if problems \
+        else notify("ok", "am-tenant-host-jobs")
+
+    notes = [l[5:].split("\t", 2) for l in lines if l.startswith("NOTE ")]
+    # Only the last state per key is relayed: a tenant that was down while the host booted is not news.
+    latest = {n[1]: n for n in notes if len(n) == 3}
+    relayed = all([notify("act", n[1], n[2]) if n[0] == "act" else notify("ok", n[1]) for n in latest.values()])
+    if notes and relayed:
+        # Drop exactly the lines that were read; later ones stay for the next run.
+        remote(f"flock {OUTBOX}.lock sed -i '1,{len(notes)}d' {OUTBOX}.tsv", timeout=60)
+    if first["CHECK"] in ("0", "3"):
+        notify("ok", "am-tenant-check-failed")   # a crash notice has no other way to clear
+
+    for name in names:
+        why = public_probe(f"am-{name}.{domain}") if domain else "no tunnel domain configured"
+        notify("act", f"am-tenant-public-{name}", f"Agent Memory 租戶 {name} 從外部連不到：{why}") if why \
+            else notify("ok", f"am-tenant-public-{name}")
+    print(f"host ok; check exit {first['CHECK']}; relayed {len(notes)} note(s); probed {names or '<none>'}")
+    return 0
+
+
+def backup_relay(argv):
+    """Fetch the archives the tenant host wrote in the last two days and upload them."""
+    r = remote("sudo -n cat /etc/agentmemory-tenants/config.json", text=True, capture_output=True, timeout=60)
+    try:
+        if r.returncode != 0:
+            raise Fail(f"cannot read the tenant host's config: {r.stderr.strip()[-300:]}")
+        src = json.loads(r.stdout).get("backup_remote", "")
+        if not src.startswith("/"):
+            raise Fail(f'the tenant host\'s backup_remote is "{src}", not a local directory; nothing to fetch')
+        with tempfile.TemporaryDirectory(prefix="am-tenant-relay-") as tmp:
+            fetch = subprocess.Popen(host_prefix() + ["bash", "-c", shlex.quote(
+                f"cd {shlex.quote(src)} && find . -type f -mtime -2 -print0 | tar --null -T - -cf -")],
+                stdout=subprocess.PIPE)
+            unpack = subprocess.run(["tar", "-x", "-C", tmp], stdin=fetch.stdout)
+            if fetch.wait() != 0 or unpack.returncode != 0:
+                raise Fail(f"fetching archives failed (remote exit {fetch.returncode}, tar exit {unpack.returncode})")
+            tenants = sorted(p.name for p in pathlib.Path(tmp).iterdir() if p.is_dir() and not p.is_symlink())
+            for name in tenants:
+                for cmd in (["copy", f"{tmp}/{name}", f"{UPLOAD_REMOTE}/{name}/"],
+                            ["delete", "--min-age", "30d", f"{UPLOAD_REMOTE}/{name}/"]):
+                    up = subprocess.run([RCLONE, *cmd], text=True, capture_output=True)
+                    if up.returncode != 0:
+                        raise Fail(f"rclone {cmd[0]} for {name}: {up.stderr.strip()[-300:]}")
+            print(f"uploaded archives for {tenants or '<none>'}")
+    except Fail as e:
+        notify("act", "am-tenant-backup-relay", f"Agent Memory 租戶備份沒有送到雲端：{e}")
+        raise
+    notify("ok", "am-tenant-backup-relay")
+    return 0
+
+
+def main():
+    argv = sys.argv[1:]
+    special = {"release": release, "check-relay": check_relay, "backup-relay": backup_relay}
+    try:
+        sys.exit(special[argv[0]](argv[1:]) if argv and argv[0] in special else passthrough(argv))
+    except Fail as e:
+        print(f"am-tenant-remote: {e}", file=sys.stderr)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()
