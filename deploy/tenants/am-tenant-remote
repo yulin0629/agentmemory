@@ -7,14 +7,19 @@ tenant host. Three things stay on the fleet host and are handed over per run:
   add / remove / apply / tunnel-init   the Cloudflare token, through stdin, never stored remotely
   release <dir> [...]                  the release directory, binaries and this directory's tool
   check-relay / backup-relay           timers: relay notify calls, probe from outside, upload archives
+  claim <github id> <login>            called by am-claim: give an organization member their tenant
+  members-check                        timer: report tenants whose owner left the organization
 
 The tenant host is reached with the command prefix in ~/.config/agentmemory/tenant-host.env:
   TENANT_HOST_SH="ssh -o BatchMode=yes user@host [limactl shell --workdir / vm]"
+  TENANT_GITHUB_ORG=...  TENANT_GITHUB_TOKEN_CMD="command that prints a token of an org member"   (claim only)
 See README.md in this directory.
 """
+import fcntl
 import json
 import os
 import pathlib
+import re
 import shlex
 import subprocess
 import sys
@@ -39,14 +44,18 @@ class Fail(Exception):
     pass
 
 
-def host_prefix():
+def setting(name):
     if not HOST_ENV.exists():
-        raise Fail(f"{HOST_ENV} is missing; it must set TENANT_HOST_SH")
-    out = subprocess.run(["bash", "-c", f'. {shlex.quote(str(HOST_ENV))}; printf %s "$TENANT_HOST_SH"'],
+        raise Fail(f"{HOST_ENV} is missing; it must set {name}")
+    out = subprocess.run(["bash", "-c", f'. {shlex.quote(str(HOST_ENV))}; printf %s "${name}"'],
                          text=True, capture_output=True).stdout
     if not out.strip():
-        raise Fail(f"{HOST_ENV} does not set TENANT_HOST_SH")
-    return shlex.split(out)
+        raise Fail(f"{HOST_ENV} does not set {name}")
+    return out.strip()
+
+
+def host_prefix():
+    return shlex.split(setting("TENANT_HOST_SH"))
 
 
 def remote(script, **kw):
@@ -209,9 +218,135 @@ def backup_relay(argv):
     return 0
 
 
+# ---------- GitHub organization members ----------
+
+NAME_RE = re.compile(r"[a-z][a-z0-9-]{0,19}[a-z0-9]")   # same rule as am-tenant
+EXIT_NOT_MEMBER, EXIT_FULL = 4, 5                        # am-claim shows a page for each
+
+
+def github(path):
+    """GET from the GitHub API as an organization member. Returns (status, parsed body or None)."""
+    token = subprocess.run(shlex.split(setting("TENANT_GITHUB_TOKEN_CMD")), text=True, capture_output=True).stdout.strip()
+    if not token:
+        raise Fail("TENANT_GITHUB_TOKEN_CMD printed no token")
+    req = urllib.request.Request("https://api.github.com" + path, headers={
+        "Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "User-Agent": "am-tenant-remote"})
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):   # a 302 from the membership check means "not visible"
+        def redirect_request(self, *a, **kw):
+            return None
+    try:
+        with urllib.request.build_opener(NoRedirect).open(req, timeout=30) as r:
+            body = r.read()
+            return r.status, (json.loads(body) if body else None)
+    except urllib.error.HTTPError as e:
+        return e.code, None
+    except OSError as e:
+        raise Fail(f"GitHub API {path}: {e}")
+
+
+def registry():
+    r = remote("sudo -n cat /etc/agentmemory-tenants/tenants.json", text=True, capture_output=True, timeout=60)
+    if r.returncode != 0:
+        raise Fail(f"cannot read the tenant registry: {r.stderr.strip()[-300:]}")
+    return json.loads(r.stdout)
+
+
+def claim(argv):
+    """Print the invite of the tenant owned by this GitHub user, creating it on first use.
+
+    The caller (am-claim) is the internet-facing side, so nothing it says is trusted: the id, the
+    login and the membership are checked again here.
+    """
+    if len(argv) != 2 or not re.fullmatch(r"[0-9]{1,12}", argv[0]) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", argv[1]):
+        raise Fail("usage: claim <github user id> <login>")
+    uid, login = int(argv[0]), argv[1]
+    status, user = github(f"/user/{uid}")
+    if status != 200 or user.get("type") != "User" or user.get("login", "").lower() != login.lower():
+        print(f"am-tenant-remote: GitHub id {uid} is not the user {login}", file=sys.stderr)
+        return EXIT_NOT_MEMBER
+    status, _ = github(f"/orgs/{setting('TENANT_GITHUB_ORG')}/members/{user['login']}")
+    if status != 204:
+        print(f"am-tenant-remote: {login} is not a member of the organization (HTTP {status})", file=sys.stderr)
+        return EXIT_NOT_MEMBER
+    lock = pathlib.Path.home() / ".local/state/am-tenant-claim.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock, "w") as held:   # two first visits at once must not race on the registry
+        fcntl.flock(held, fcntl.LOCK_EX)
+        reg = registry()
+        mine = next((t for t in reg["tenants"] if t.get("github_id") == uid), None)
+        if mine:
+            cmd, stdin = f"am-tenant invite {shlex.quote(mine['name'])}", None
+        else:
+            taken = {t["name"] for t in reg["tenants"]} | set(reg.get("retired", []))
+            name = next((n for n in (login.lower(), f"gh{uid}") if NAME_RE.fullmatch(n) and n not in taken), None)
+            if not name:
+                notify("act", "am-tenant-claim-failed", f"Agent Memory：{login} 領取失敗，可用的名字都已用過或已退役。")
+                raise Fail(f"no free name for {login}")
+            cmd = ("IFS= read -r AM_TENANT_CF_TOKEN; IFS= read -r AM_TENANT_CF_ACCOUNT; "
+                   "export AM_TENANT_CF_TOKEN AM_TENANT_CF_ACCOUNT; "
+                   f"am-tenant add {shlex.quote(name)} --github-id {uid}")
+            stdin = cloudflare_lines()
+        r = remote(cmd, input=stdin, text=True, capture_output=True, timeout=600)
+    if r.returncode != 0:
+        why = r.stderr.strip()[-400:]
+        if "slots are in use" in why or "not enough memory" in why:
+            notify("act", "am-tenant-claim-full", f"Agent Memory 名額或記憶體已滿，{login} 無法領取：{why}")
+            return EXIT_FULL
+        notify("act", "am-tenant-claim-failed", f"Agent Memory：{login} 領取失敗：{why}")
+        raise Fail(why)
+    invite = [l for l in r.stdout.splitlines() if l.startswith(("AGENTMEMORY_URL=", "AGENTMEMORY_SECRET="))]
+    if len(invite) != 2:
+        raise Fail("the tenant host returned no invite")
+    print("\n".join(invite))
+    return 0
+
+
+def claim_stdin(argv):
+    """Socket-activated form of claim for am-claim: one "<id> <login>" line in, the invite and "EXIT <code>" out."""
+    try:
+        rc = claim(sys.stdin.readline().split())
+    except Fail as e:
+        print(f"am-tenant-remote: {e}", file=sys.stderr)
+        rc = 2
+    print(f"EXIT {rc}", flush=True)
+    return 0
+
+
+def members_check(argv):
+    """Report every tenant whose recorded GitHub owner is no longer in the organization."""
+    org, members, page = setting("TENANT_GITHUB_ORG"), set(), 1
+    try:
+        while True:
+            status, batch = github(f"/orgs/{org}/members?per_page=100&page={page}")
+            if status != 200:
+                raise Fail(f"listing members of {org}: HTTP {status}")
+            if not batch:
+                break
+            members |= {m["id"] for m in batch}
+            page += 1
+        if not members:   # an empty list would flag everybody
+            raise Fail(f"{org} returned no members")
+        owned = [t for t in registry()["tenants"] if t.get("github_id")]
+    except Fail as e:
+        notify("act", "am-tenant-members-check", f"Agent Memory 的 org 成員比對沒有完成：{e}")
+        raise
+    notify("ok", "am-tenant-members-check")
+    gone = [t for t in owned if t["github_id"] not in members]
+    for t in owned:
+        if t in gone:
+            notify("act", f"am-tenant-member-{t['name']}", f"Agent Memory 租戶 {t['name']}（GitHub 編號 {t['github_id']}）的"
+                   f"擁有者已不在 {org}。確認後在 oracle-cloud 執行：am-tenant remove {t['name']}")
+        else:
+            notify("ok", f"am-tenant-member-{t['name']}")
+    print(f"{len(members)} member(s) in {org}; {len(owned)} claimed tenant(s); not in the org: {[t['name'] for t in gone] or '<none>'}")
+    return 0
+
+
 def main():
     argv = sys.argv[1:]
-    special = {"release": release, "check-relay": check_relay, "backup-relay": backup_relay}
+    special = {"release": release, "check-relay": check_relay, "backup-relay": backup_relay,
+               "claim": claim, "claim-stdin": claim_stdin, "members-check": members_check}
     try:
         sys.exit(special[argv[0]](argv[1:]) if argv and argv[0] in special else passthrough(argv))
     except Fail as e:

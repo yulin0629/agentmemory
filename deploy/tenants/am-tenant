@@ -32,7 +32,7 @@ HOMES = pathlib.Path("/var/lib/agentmemory-tenants")
 OPT = pathlib.Path("/opt/agentmemory")
 STATE = pathlib.Path.home() / ".local/state/am-tenant"   # high-water marks, owned by the operator
 
-MAX_SLOTS = 8
+MAX_SLOTS = 16
 MEMORY_MAX_MB = 1500        # per-tenant cgroup limit in agentmemory-tenant@.service; keep the two equal
 RESERVE_MB = 4096           # free memory that must remain after admitting one more tenant
 DISK_WARN_MB = 3072         # per-tenant data size that `check` reports
@@ -458,7 +458,10 @@ def cmd_add(args):
         avail = mem_available_mb()
         if avail - MEMORY_MAX_MB < RESERVE_MB:
             raise Fail(f"not enough memory: {avail} MB available, need {MEMORY_MAX_MB} + {RESERVE_MB} reserve")
-        reg["tenants"].append({"name": name, "slot": free[0]})
+        entry = {"name": name, "slot": free[0]}
+        if args.github_id:   # who claimed it; `am-tenant-remote members-check` compares it with the org
+            entry["github_id"] = args.github_id
+        reg["tenants"].append(entry)
         save_registry(reg)
     apply(reg)
     cfg = load_config()
@@ -525,7 +528,7 @@ def cleanup_removed(t):
 
 def cmd_list(args):
     reg = load_registry()
-    print(f"{'name':<14}{'slot':<6}{'port':<7}{'state':<10}{'mem MB':<8}{'disk MB':<9}sessions")
+    print(f"{'name':<23}{'slot':<6}{'port':<7}{'state':<10}{'mem MB':<8}{'disk MB':<9}sessions")
     for t in sorted(reg["tenants"], key=lambda t: t["slot"]):
         lay = layout(t)
         state = run("systemctl", "is-active", lay["unit"], check=False).stdout.strip()
@@ -534,7 +537,7 @@ def cmd_list(args):
         disk = sudo("du", "-sm", str(lay["home"]), check=False).stdout.split()[:1] or ["-"]
         status, body = http(lay["port"], "/agentmemory/sessions", secret_of(lay))
         sessions = len(body["sessions"]) if status == 200 and isinstance(body, dict) else f"HTTP {status}"
-        print(f"{t['name']:<14}{t['slot']:<6}{lay['port']:<7}{state:<10}{mem!s:<8}{disk[0]:<9}{sessions}")
+        print(f"{t['name']:<23}{t['slot']:<6}{lay['port']:<7}{state:<10}{mem!s:<8}{disk[0]:<9}{sessions}")
     if reg.get("retired"):
         print("retired names:", ", ".join(reg["retired"]))
 
@@ -652,6 +655,8 @@ def main():
                             ("invite", cmd_invite, "print a tenant's URL and credential")):
         s = sub.add_parser(name, help=help_)
         s.add_argument("name")
+        if name == "add":
+            s.add_argument("--github-id", type=int, help="GitHub user id of the owner, recorded in the registry")
         s.set_defaults(fn=fn)
     sub.add_parser("list", help="show every tenant").set_defaults(fn=cmd_list)
     sub.add_parser("apply", help="converge the host to tenants.json").set_defaults(fn=cmd_apply)

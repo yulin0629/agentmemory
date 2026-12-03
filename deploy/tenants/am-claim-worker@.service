@@ -1,0 +1,12 @@
+[Unit]
+Description=Give one organization member their agentmemory tenant (started per request by am-claim)
+
+[Service]
+User=@OPERATOR@
+Environment=HOME=@OPERATOR_HOME@
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/opt/agentmemory/tenants/am-tenant-remote claim-stdin
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=700

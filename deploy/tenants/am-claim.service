@@ -1,0 +1,24 @@
+[Unit]
+Description=Claim page for agentmemory tenants (GitHub sign-in)
+After=network-online.target
+Wants=network-online.target am-claim-worker.socket
+
+[Service]
+User=am-claim
+# AM_CLAIM_CLIENT_ID, AM_CLAIM_CLIENT_SECRET, AM_CLAIM_COOKIE_KEY, AM_CLAIM_PUBLIC_URL, AM_CLAIM_ORG_LABEL
+EnvironmentFile=/etc/am-claim/env
+ExecStart=/opt/agentmemory/tenants/am-claim
+Restart=always
+RestartSec=5
+# The page faces the internet: it may talk to GitHub and to the worker socket, nothing else.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=200M
+
+[Install]
+WantedBy=multi-user.target

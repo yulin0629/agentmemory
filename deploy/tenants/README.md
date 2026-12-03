@@ -45,9 +45,27 @@ Nothing reports a problem while the fleet host itself is down.
 
 Verified on 2026-12-03 with a Lima VM (Ubuntu 24.04, arm64) on a Mac: `add` with DNS, the checks in "How it works" between two tenants, capture, compression and `memory_save`/`memory_smart_search` from the Claude Code plugin, a VM stop and start, `backup` through to the bucket, relayed notices for a stopped tenant, and an unreachable host. Not verified: a power loss or macOS restart of the Mac.
 
+## Claim page (GitHub sign-in)
+
+A member of one GitHub organization opens the page, signs in with GitHub and sees their URL and secret. The first visit creates the tenant; a later visit shows the same credential. The operator does not run `add` or hand out secrets.
+
+- `am-claim` (`am-claim.service`, account `am-claim`) serves the page on loopback. It asks GitHub for no permissions and learns only the visitor's id and login. It holds the OAuth client secret and a cookie key. The one thing it can do on the host is write `<id> <login>` to `/run/am-claim/worker.sock`.
+- Behind the socket, `am-tenant-remote claim-stdin` runs as the operator (`am-claim-worker@.service`). It asks GitHub again whether that id has that login and is a member of the organization. Then it prints the invite of the tenant with that `github_id`, or creates a tenant named after the login (lower case; `gh<id>` when the login is not a valid or free name).
+- `am-tenant-remote-members.timer` (daily) reports through `notify` every claimed tenant whose owner is no longer in the organization. It removes nothing: run `am-tenant remove <name>`. Until then that person can still use their tenant.
+
+Setup on the fleet host:
+
+1. Create a GitHub OAuth app owned by the organization, with callback `<public URL>/callback`.
+2. Create the account `am-claim` and write `/etc/am-claim/env` (root:am-claim, mode 640): `AM_CLAIM_CLIENT_ID`, `AM_CLAIM_CLIENT_SECRET`, `AM_CLAIM_COOKIE_KEY` (random), `AM_CLAIM_PUBLIC_URL`, `AM_CLAIM_ORG_LABEL`.
+3. Add `TENANT_GITHUB_ORG` and `TENANT_GITHUB_TOKEN_CMD` (prints a token that can list the members) to `~/.config/agentmemory/tenant-host.env`.
+4. Install `am-claim.service`, `am-claim-worker.socket`, `am-claim-worker@.service` and the two `am-tenant-remote-members` units with `@OPERATOR@` and `@OPERATOR_HOME@` filled in.
+5. Publish `127.0.0.1:8793` at the public URL. Here that is its own tunnel, `am-claim-tunnel.service`, with its files in `/etc/am-claim/`.
+
+Verified on 2026-12-03 with a stand-in for GitHub's sign-in endpoints and the real GitHub API for the membership checks: a non-member and an id that does not match the login are refused, a member's first visit creates the tenant and later visits show the same credential, a wrong `state`, a rejected code and an altered session cookie do not sign anyone in. Not verified: a sign-in through GitHub itself.
+
 ## What a teammate does
 
-They get two values from `am-tenant add`: a URL (`https://am-<name>.<domain>`) and a secret.
+They get two values, from the claim page or from the operator's `am-tenant add`: a URL (`https://am-<name>.<domain>`) and a secret.
 
 Claude Code:
 
@@ -66,7 +84,7 @@ Verified on 2026-12-02 with Claude Code 2.1.334 in an empty home directory: inst
 
 ## How it works
 
-The registry `/etc/agentmemory-tenants/tenants.json` holds a name and a slot (1-8) per tenant. Everything else is derived in `layout()`:
+The registry `/etc/agentmemory-tenants/tenants.json` holds a name and a slot (1-16) per tenant, and the owner's GitHub user id when the tenant was claimed through the claim page. Everything else is derived in `layout()`:
 
 | Item | Value |
 | --- | --- |
@@ -96,7 +114,7 @@ Restore: stop the unit, extract the archive into `/var/lib/agentmemory-tenants`,
 
 ## Limits
 
-- At most 8 tenants. `add` refuses when less than 4 GB of memory would remain free after reserving 1.5 GB for the new tenant. An empty instance used about 130 MB; the operator's instance with about 300k records uses 2.3 GB, so memory grows with data.
+- At most 16 tenants. `add` refuses when less than 4 GB of memory would remain free after reserving 1.5 GB for the new tenant. An empty instance used about 130 MB; the operator's instance with about 300k records uses 2.3 GB, so memory grows with data.
 - A tenant over its memory limit is killed and restarted; `check` reports it when it is near the limit.
 - Tenant search is BM25 only. No embedding key is shared with tenants.
 - A retired name cannot be used again, so an old client cannot deliver into a new tenant with the same hostname.

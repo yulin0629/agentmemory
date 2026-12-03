@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""Claim page: an organization member signs in with GitHub and gets their own agentmemory tenant.
+
+This process faces the internet and holds only the GitHub OAuth client secret and a cookie key.
+It learns who the visitor is (GitHub asks for no permissions) and writes the id and login to the
+worker socket. Behind it `am-tenant-remote claim-stdin` runs as the operator in its own unit, checks
+the membership again and answers with the invite. This process has no other way to act on the host.
+Settings come from the environment (see am-claim.service). See README.md in this directory.
+"""
+import hashlib
+import hmac
+import html
+import http.server
+import json
+import os
+import secrets
+import socket
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+
+CLIENT_ID = os.environ["AM_CLAIM_CLIENT_ID"]
+CLIENT_SECRET = os.environ["AM_CLAIM_CLIENT_SECRET"]
+COOKIE_KEY = os.environ["AM_CLAIM_COOKIE_KEY"].encode()
+PUBLIC_URL = os.environ["AM_CLAIM_PUBLIC_URL"].rstrip("/")
+PORT = int(os.environ.get("AM_CLAIM_PORT", "8793"))
+WORKER = os.environ.get("AM_CLAIM_WORKER", "/run/am-claim/worker.sock")
+ORG = os.environ.get("AM_CLAIM_ORG_LABEL", "the organization")   # shown on the page only
+GITHUB = os.environ.get("AM_CLAIM_GITHUB", "https://github.com")
+GITHUB_API = os.environ.get("AM_CLAIM_GITHUB_API", "https://api.github.com")
+SESSION_SECONDS = 900
+EXIT_NOT_MEMBER, EXIT_FULL = 4, 5   # from am-tenant-remote claim
+
+jobs, jobs_lock = {}, threading.Lock()   # github id -> {"done": bool, "rc": int, "out": str}
+
+
+def sign(text):
+    return hmac.new(COOKIE_KEY, text.encode(), hashlib.sha256).hexdigest()
+
+
+def session_cookie(uid, login):
+    body = f"{uid}.{login}.{int(time.time()) + SESSION_SECONDS}"
+    return f"{body}.{sign(body)}"
+
+
+def read_session(value):
+    """Return (id, login) from a cookie this process signed and that has not expired, else None."""
+    body, _, mac = (value or "").rpartition(".")
+    parts = body.split(".")
+    if len(parts) != 3 or not hmac.compare_digest(mac, sign(body)):
+        return None
+    uid, login, expires = parts
+    if not uid.isdigit() or not expires.isdigit() or int(expires) < time.time():
+        return None
+    return int(uid), login
+
+
+def run_claim(uid, login):
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(660)
+            s.connect(WORKER)
+            s.sendall(f"{uid} {login}\n".encode())
+            s.shutdown(socket.SHUT_WR)
+            out = b"".join(iter(lambda: s.recv(65536), b"")).decode()
+        last = out.rstrip().rsplit("\n", 1)[-1]   # the worker ends with "EXIT <code>"
+        rc = int(last[5:]) if last.startswith("EXIT ") and last[5:].isdigit() else 1
+        if rc not in (0, EXIT_NOT_MEMBER, EXIT_FULL):
+            print(f"claim for {login} ({uid}) failed: worker exit {rc}", file=sys.stderr, flush=True)
+    except Exception as e:
+        rc, out = 1, ""
+        print(f"claim for {login} ({uid}) failed: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+    with jobs_lock:
+        jobs[uid] = {"done": True, "rc": rc, "out": out}
+
+
+def github_identity(code):
+    """Exchange the OAuth code and return (id, login) of the account that signed in."""
+    data = urllib.parse.urlencode({"client_id": CLIENT_ID, "client_secret": CLIENT_SECRET, "code": code,
+                                   "redirect_uri": PUBLIC_URL + "/callback"}).encode()
+    req = urllib.request.Request(GITHUB + "/login/oauth/access_token", data=data,
+                                 headers={"Accept": "application/json", "User-Agent": "am-claim"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        token = json.loads(r.read()).get("access_token")
+    if not token:
+        raise ValueError("GitHub returned no access token")
+    req = urllib.request.Request(GITHUB_API + "/user", headers={
+        "Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "User-Agent": "am-claim"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        user = json.loads(r.read())
+    return int(user["id"]), str(user["login"])
+
+
+PAGE = """<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">{refresh}<title>Agent Memory</title>
+<style>body{{font:16px/1.6 system-ui,sans-serif;max-width:40rem;margin:3rem auto;padding:0 1rem;color:#222}}
+pre{{background:#f3f3f3;padding:.8rem;border-radius:6px;overflow-x:auto;white-space:pre-wrap;word-break:break-all}}
+a.button{{display:inline-block;background:#222;color:#fff;padding:.6rem 1.2rem;border-radius:6px;text-decoration:none}}
+</style></head><body><h1>Agent Memory</h1>{body}</body></html>"""
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    server_version = "am-claim"
+    sys_version = ""
+
+    def log_message(self, fmt, *args):   # the query string carries the OAuth code, so only the path is logged
+        print(f"{self.command} {urllib.parse.urlsplit(self.path).path} -> {args[1] if len(args) > 1 else ''}",
+              file=sys.stderr, flush=True)
+
+    def cookie(self, name):
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            key, _, value = part.strip().partition("=")
+            if key == name:
+                return value
+        return None
+
+    def send(self, status, body="", refresh=0, headers=()):
+        text = PAGE.format(body=body, refresh=f'<meta http-equiv="refresh" content="{refresh}">' if refresh else "").encode()
+        self.send_response(status)
+        for key, value in (("Content-Type", "text/html; charset=utf-8"), ("Content-Length", str(len(text))),
+                           ("Cache-Control", "no-store"), ("X-Frame-Options", "DENY"), ("Referrer-Policy", "no-referrer"),
+                           ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'"), *headers):
+            self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(text)
+
+    def redirect(self, location, cookies=()):
+        self.send_response(302)
+        self.send_header("Location", location)
+        self.send_header("Cache-Control", "no-store")
+        for name, value, seconds in cookies:
+            self.send_header("Set-Cookie", f"{name}={value}; Path=/; Max-Age={seconds}; HttpOnly; Secure; SameSite=Lax")
+        self.end_headers()
+
+    def do_GET(self):
+        url = urllib.parse.urlsplit(self.path)
+        query = urllib.parse.parse_qs(url.query)
+        if url.path == "/":
+            self.home()
+        elif url.path == "/login":
+            state = secrets.token_hex(16)
+            self.redirect(GITHUB + "/login/oauth/authorize?" + urllib.parse.urlencode({
+                "client_id": CLIENT_ID, "redirect_uri": PUBLIC_URL + "/callback", "state": state, "allow_signup": "false"}),
+                cookies=[("__Host-state", state, 600)])
+        elif url.path == "/callback":
+            self.callback(query.get("code", [""])[0], query.get("state", [""])[0])
+        else:
+            self.send(404, "<p>找不到這個頁面。</p>")
+
+    def callback(self, code, state):
+        expected = self.cookie("__Host-state") or ""
+        if not code or not state or not hmac.compare_digest(state, expected):
+            return self.send(400, '<p>登入流程已失效，請重新開始。</p><p><a class="button" href="/login">用 GitHub 登入</a></p>')
+        try:
+            uid, login = github_identity(code)
+        except Exception as e:
+            print(f"GitHub sign-in failed: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+            return self.send(502, '<p>GitHub 登入沒有完成，請再試一次。</p><p><a class="button" href="/login">用 GitHub 登入</a></p>')
+        self.redirect("/", cookies=[("__Host-session", session_cookie(uid, login), SESSION_SECONDS), ("__Host-state", "", 0)])
+
+    def home(self):
+        session = read_session(self.cookie("__Host-session"))
+        if not session:
+            return self.send(200, f"<p>{html.escape(ORG)} 的成員可以在這裡領取自己的 Agent Memory。每個人的記憶各自獨立，別人看不到。</p>"
+                                  '<p><a class="button" href="/login">用 GitHub 登入</a></p>'
+                                  "<p>登入只用來確認你的 GitHub 帳號，不會要求任何權限。</p>")
+        uid, login = session
+        with jobs_lock:
+            job = jobs.get(uid)
+            if job and job["done"]:
+                del jobs[uid]   # a reload asks again, so a later visit shows the current credential
+            elif not job:
+                jobs[uid] = {"done": False}
+                threading.Thread(target=run_claim, args=(uid, login), daemon=True).start()
+        who = html.escape(login)
+        if not job or not job["done"]:
+            return self.send(200, f"<p>你好，{who}。正在準備你的 Agent Memory，第一次大約需要一分鐘，這個頁面會自己更新。</p>", refresh=4)
+        if job["rc"] == EXIT_NOT_MEMBER:
+            return self.send(403, f"<p>{who} 不是 {html.escape(ORG)} 的成員，不能領取。</p>")
+        if job["rc"] == EXIT_FULL:
+            return self.send(503, "<p>名額已滿，已通知管理員。</p>")
+        invite = dict(l.split("=", 1) for l in job["out"].splitlines() if "=" in l)
+        if job["rc"] != 0 or "AGENTMEMORY_URL" not in invite or "AGENTMEMORY_SECRET" not in invite:
+            return self.send(500, '<p>準備失敗，已通知管理員。稍後可以<a href="/">再試一次</a>。</p>')
+        self.send(200, f"""<p>你好，{who}。這是你的 Agent Memory，請不要把密鑰給別人。</p>
+<p>伺服器網址</p><pre>{html.escape(invite["AGENTMEMORY_URL"])}</pre>
+<p>密鑰</p><pre>{html.escape(invite["AGENTMEMORY_SECRET"])}</pre>
+<h2>在 Claude Code 安裝</h2>
+<p>1. 在 Claude Code 依序輸入：</p>
+<pre>/plugin marketplace add yulin0629/agentmemory
+/plugin install agentmemory@agentmemory</pre>
+<p>2. Claude Code 會問兩個設定：把上面的網址填進 agentmemory server URL，密鑰填進 agentmemory server secret。之後要改可以輸入 <code>/plugin configure agentmemory@agentmemory</code>。</p>
+<p>3. 重新啟動 Claude Code。</p>
+<p>忘記密鑰時，回到這個頁面重新登入就能再看到。</p>""")
+
+
+if __name__ == "__main__":
+    http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()

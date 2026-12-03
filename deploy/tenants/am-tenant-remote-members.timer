@@ -1,0 +1,9 @@
+[Unit]
+Description=Compare claimed agentmemory tenants with the GitHub organization daily
+
+[Timer]
+OnCalendar=*-*-* 01:17:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

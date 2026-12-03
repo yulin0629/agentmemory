@@ -1,0 +1,9 @@
+[Unit]
+Description=Report agentmemory tenants whose owner left the GitHub organization
+
+[Service]
+Type=oneshot
+User=@OPERATOR@
+Environment=HOME=@OPERATOR_HOME@
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/opt/agentmemory/tenants/am-tenant-remote members-check

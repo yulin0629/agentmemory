@@ -1,0 +1,13 @@
+[Unit]
+Description=Worker socket for the agentmemory claim page
+
+[Socket]
+ListenStream=/run/am-claim/worker.sock
+SocketUser=root
+SocketGroup=am-claim
+SocketMode=0660
+Accept=yes
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target
