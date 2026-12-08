@@ -252,19 +252,25 @@ function replaceFact(text: string, fact: Fact, olds: string[], next: string): st
   return out;
 }
 
-const VERSION_FILES: Array<{ file: RegExp; pattern: (v: string) => RegExp; replace: (v: string) => string }> = [
+const VERSION_FILES: Array<{ file: RegExp; npmPin?: boolean; pattern: (v: string) => RegExp; replace: (v: string) => string }> = [
   { file: /(^|\/)(package|plugin|openclaw\.plugin)\.json$/, pattern: (v) => new RegExp(`("version":\\s*")${escapeRegex(v)}(")`), replace: (v) => `$1${v}$2` },
   { file: /^deploy\/.*(Dockerfile|\.ya?ml)$/, pattern: (v) => new RegExp(`(AGENTMEMORY_VERSION[=:]\\s*"?|value:\\s*")${escapeRegex(v)}\\b`, "g"), replace: (v) => `$1${v}` },
   { file: /^src\/version\.ts$/, pattern: (v) => new RegExp(`(VERSION = ")${escapeRegex(v)}(")`), replace: (v) => `$1${v}$2` },
   { file: /^AGENTS\.md$/, pattern: (v) => new RegExp(`(## Current Stats \\(v)${escapeRegex(v)}(\\))`), replace: (v) => `$1${v}$2` },
-  { file: /^packages\/mcp\/package\.json$/, pattern: (v) => new RegExp(`("@agentmemory/agentmemory":\\s*"~?)${escapeRegex(v)}(")`), replace: (v) => `$1${v}$2` },
+  { file: /^packages\/mcp\/package\.json$/, npmPin: true, pattern: (v) => new RegExp(`("@agentmemory/agentmemory":\\s*"~?)${escapeRegex(v)}(")`), replace: (v) => `$1${v}$2` },
   { file: /^plugin\/\.devin-plugin\/plugin\.json$/, pattern: (v) => new RegExp(`("@agentmemory/mcp@)${escapeRegex(v)}(")`), replace: (v) => `$1${v}$2` },
 ];
 
 function syncVersion(files: Map<string, string>, from: string, to: string): void {
   for (const [path, text] of files) {
     let next = text;
-    for (const rule of VERSION_FILES.filter((r) => r.file.test(path))) next = next.replace(rule.pattern(from), rule.replace(to));
+    for (const rule of VERSION_FILES.filter((r) => r.file.test(path))) {
+      // Fork builds are local. Devin and the MCP dependency must resolve on npm.
+      const npmVersion = rule.npmPin || path === "plugin/.devin-plugin/plugin.json";
+      const oldVersion = npmVersion ? from.replace(/-yulin\.\d+$/, "") : from;
+      const newVersion = npmVersion ? to.replace(/-yulin\.\d+$/, "") : to;
+      next = next.replace(rule.pattern(oldVersion), rule.replace(newVersion));
+    }
     if (next !== text) files.set(path, next);
   }
   const types = files.get("src/types.ts");
@@ -279,7 +285,7 @@ function syncVersion(files: Map<string, string>, from: string, to: string): void
     );
   }
   const changelog = files.get("CHANGELOG.md");
-  if (changelog && !changelog.includes(`## [${to}]`)) {
+  if (changelog && !/-yulin\.\d+$/.test(to) && !changelog.includes(`## [${to}]`)) {
     const date = new Date().toISOString().slice(0, 10);
     let next = changelog.replace(/^## \[Unreleased\]\s*$/m, `## [Unreleased]\n\n## [${to}] — ${date}`);
     next = next.replace(/^(\[[0-9][^\]]*\]: )/m, `[${to}]: ${REPO_URL}/compare/v${from}...v${to}\n$1`);

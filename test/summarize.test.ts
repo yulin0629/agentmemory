@@ -147,6 +147,21 @@ async function setupHandler(opts: {
   return { handler, kv };
 }
 
+describe.skipIf(process.platform === "win32")("exclusive session summary command", () => {
+  it("keeps the previous provider out of retries when the command fails", async () => {
+    vi.stubEnv("AGENTMEMORY_SESSION_SUMMARY_COMMAND", "/bin/false");
+    try {
+      const provider = makeProvider([summaryXml({ title: "unintended fallback" })]);
+      const { handler, kv } = await setupHandler({ sessionId: "command-test", obsCount: 1, provider });
+      expect((await handler({ sessionId: "command-test" })).success).toBe(false);
+      expect(provider.calls).toHaveLength(0);
+      expect(await kv.get("summaries", "command-test")).toBeNull();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
+
 describe("mem::summarize chunking", () => {
   const ORIGINAL_ENV = { ...process.env };
 

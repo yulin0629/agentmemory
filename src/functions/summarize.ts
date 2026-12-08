@@ -1,4 +1,7 @@
 import type { IIIClient } from "iii-sdk";
+import { execFile } from "node:child_process";
+import { isAbsolute } from "node:path";
+import { getEnvVar } from "../config.js";
 import { randomUUID } from "node:crypto";
 import type {
   CompressedObservation,
@@ -254,13 +257,29 @@ async function reduceWithExisting(
   );
 }
 
+function runSummaryCommand(command: string, system: string, prompt: string, timeout: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = execFile(command, [], {
+      timeout, killSignal: "SIGKILL", maxBuffer: 1024 * 1024,
+      env: { HOME: process.env.HOME, PATH: process.env.PATH, AGENTMEMORY_SDK_CHILD: "1" },
+    }, (err, stdout) => {
+      if (err || !stdout.trim()) reject(new Error("session_summary_command_failed"));
+      else resolve(stdout);
+    });
+    child.stdin?.on("error", () => { /* execFile reports early child exit. */ });
+    child.stdin?.end(JSON.stringify({ system, prompt }));
+  });
+}
+
 export function registerSummarizeFunction(
   sdk: IIIClient,
   kv: StateKV,
   provider: MemoryProvider,
   metricsStore?: MetricsStore,
 ): void {
-  registerSummaryRecoveryFunction(sdk, kv, () => !isNoopProvider(provider));
+  const command = getEnvVar("AGENTMEMORY_SESSION_SUMMARY_COMMAND");
+  if (command && !isAbsolute(command)) throw new Error("AGENTMEMORY_SESSION_SUMMARY_COMMAND requires an absolute executable path");
+  registerSummaryRecoveryFunction(sdk, kv, () => Boolean(command) || !isNoopProvider(provider));
   const lockPrefix = `summary:${randomUUID()}`;
   const summarize = async (data: { sessionId: string; force?: boolean } | undefined) => {
       const startMs = Date.now();
@@ -309,7 +328,7 @@ export function registerSummarizeFunction(
       const input = incremental ? compressed.slice(coveredCount) : compressed;
       const coveredThrough = visibleAt(compressed[compressed.length - 1]);
 
-      if (isNoopProvider(provider)) {
+      if (!command && isNoopProvider(provider)) {
         logger.info("Summarize skipped — no LLM provider configured", {
           sessionId,
         });
@@ -328,6 +347,7 @@ export function registerSummarizeFunction(
         summarize: async (system, prompt) => {
           const remaining = timeoutMs - (Date.now() - startMs);
           if (remaining <= 0) throw new Error("summary_timeout");
+          if (command) return runSummaryCommand(command, system, prompt, remaining);
           let timer: ReturnType<typeof setTimeout> | undefined;
           try {
             return await Promise.race([provider.summarize(system, prompt), new Promise<never>((_, reject) => {
