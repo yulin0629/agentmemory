@@ -388,6 +388,49 @@ describe("compression recovery", () => {
     expect(r.provider.compress).not.toHaveBeenCalled();
   });
 
+  it("limits concurrent compression across sessions and drains the queue after a failure", async () => {
+    vi.useFakeTimers();
+    let running = 0, peak = 0, started = 0;
+    const r = rig({ name: "test", summarize: vi.fn(), compress: async () => {
+      const first = ++started === 1;
+      peak = Math.max(peak, ++running);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      running--;
+      if (first) throw new Error("unavailable");
+      return xml;
+    } });
+    const tasks = Array.from({ length: 24 }, async (_, i) => {
+      const sessionId = `burst-${i}`;
+      await r.seed("obs", sessionId);
+      return r.call("mem::compress", { observationId: "obs", sessionId });
+    });
+    await vi.advanceTimersByTimeAsync(350);
+    expect(peak).toBe(8);
+    expect(started).toBe(24);
+    const results = await Promise.all(tasks);
+    expect(results.filter((result) => result.success)).toHaveLength(23);
+    expect(results.find((result) => !result.success)).toMatchObject({ retryable: true });
+  });
+
+  it("does not send expired queued work when a provider finally returns", async () => {
+    vi.useFakeTimers();
+    const model = deferred<string>();
+    const r = rig({ name: "test", compress: vi.fn(() => model.promise), summarize: vi.fn() });
+    const tasks = Array.from({ length: 10 }, async (_, i) => {
+      const observationId = `queued-${i}`;
+      await r.seed(observationId);
+      return r.call("mem::compress", { observationId, sessionId: "session-recovery" });
+    });
+    await vi.advanceTimersByTimeAsync(COMPRESSION_TIMEOUT_MS + 1);
+    for (const result of await Promise.all(tasks)) expect(result).toMatchObject({ success: false, retryable: true });
+    const retry = r.call("mem::compress", { observationId: "queued-9", sessionId: "session-recovery" });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(r.provider.compress).toHaveBeenCalledTimes(8);
+    model.resolve(xml);
+    await expect(retry).resolves.toMatchObject({ success: true });
+    expect(r.provider.compress).toHaveBeenCalledTimes(9);
+  });
+
   it.each([xml, "invalid late output"])("bounds hung model calls without starting correction calls after timeout (%s)", async (lateOutput) => {
     vi.useFakeTimers(); const model = deferred<string>(); const r = rig({ name: "test", compress: vi.fn(() => model.promise), summarize: vi.fn() }); await r.seed();
     const task = r.call("mem::compression-retry", { sessionId: "session-recovery" });

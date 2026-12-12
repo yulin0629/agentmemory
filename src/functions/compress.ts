@@ -25,6 +25,7 @@ import { compressionRaw, needsCompression, observationRevision, pendingCompressi
 import { registerCompressionRecovery } from "./compression-recovery.js";
 
 export const COMPRESSION_TIMEOUT_MS = 60_000;
+const MAX_COMPRESSION_CALLS = 8;
 
 type CompressRequest = { observationId: string; sessionId: string; raw?: RawObservation; expectedRevision?: string; scope?: { project?: string; agentId?: string } };
 export type CompressResult = {
@@ -58,6 +59,10 @@ export function registerCompressFunction(
   const active = activeByStore.get(kv) ?? new Map<string, ActiveCompression>();
   activeByStore.set(kv, active);
 
+  // Observation bursts from separate sessions share one provider budget per worker.
+  let available = MAX_COMPRESSION_CALLS;
+  const waiting = new Set<() => void>();
+
   async function matchesScope(data: CompressRequest, row: StoredObservation): Promise<boolean> {
     if (!data.scope) return true;
     const session = await kv.get<Session>(KV.sessions, data.sessionId);
@@ -78,6 +83,39 @@ export function registerCompressFunction(
         })]);
       } finally { clearTimeout(timer); }
     }
+
+    async function callModel(work: () => Promise<string>): Promise<string> {
+      let resume: (() => void) | undefined;
+      try {
+        return await bounded(async () => {
+          if (available > 0) {
+            available--;
+          } else {
+            await new Promise<void>((resolve) => {
+              resume = resolve;
+              waiting.add(resolve);
+            });
+          }
+          // A caller can time out before its provider settles. Keep that slot
+          // occupied and never start a queued request past its original deadline.
+          try {
+            if (Date.now() >= deadline) throw new Error("compression_timeout");
+            return await work();
+          } finally {
+            const next = waiting.values().next().value;
+            if (next) {
+              waiting.delete(next);
+              next();
+            } else {
+              available++;
+            }
+          }
+        });
+      } finally {
+        if (resume) waiting.delete(resume);
+      }
+    }
+
     const prepared = await withKeyedLock(`obs:${sessionId}`, async () => {
       const stored = await kv.get<StoredObservation>(KV.observations(sessionId), observationId);
       if (!stored || typeof stored !== "object" || stored.id !== observationId || stored.sessionId !== sessionId) return null;
@@ -143,7 +181,7 @@ export function registerCompressFunction(
             else if (raw.imageData.endsWith(".gif")) mimeType = "image/gif";
           }
 
-          imageDescription = await bounded(() => provider.describeImage!(base64Data, mimeType, VISION_DESCRIPTION_PROMPT));
+          imageDescription = await callModel(() => provider.describeImage!(base64Data, mimeType, VISION_DESCRIPTION_PROMPT));
           logger.info("Image described by vision model", { obsId: observationId });
         } catch {
           logger.warn("Vision model call failed, falling back to text-only compression", { obsId: observationId });
@@ -168,7 +206,7 @@ export function registerCompressFunction(
       };
       const result = await compressWithRetry({
         ...provider,
-        compress: (system, user) => bounded(() => provider.compress(system, user)),
+        compress: (system, user) => callModel(() => provider.compress(system, user)),
       }, COMPRESSION_SYSTEM, prompt, validator, 1);
       if (!result.valid) {
         return fail(result.errors?.includes("xml_parse_failed") ? "parse_failed" : "validation_failed");
