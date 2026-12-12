@@ -547,7 +547,28 @@ class AgentMemoryProvider(MemoryProvider):
             },
         ]
 
+    def _telegram_search_allowed(self) -> bool:
+        # Manual search spans the whole store. Only a single-user DM can use it.
+        try:
+            from gateway.platforms._shared import platform_gate_env
+            from gateway.session_context import bound_session_env
+        except ImportError:
+            return False
+        actor = bound_session_env("HERMES_SESSION_ACTOR_ID")
+        allowed = platform_gate_env("TELEGRAM_ALLOWED_USERS")
+        return (
+            bool(self._owner_id)
+            and bound_session_env("HERMES_SESSION_PLATFORM") == "telegram"
+            and bound_session_env("HERMES_SESSION_CHAT_TYPE") == "dm"
+            and actor == bound_session_env("HERMES_SESSION_CHAT_ID") == allowed
+            and allowed.isdecimal()
+            and self._owner(actor) == self._owner_id
+        )
+
     def handle_tool_call(self, name: str, args: dict) -> str:
+        if self._platform == "telegram" and name in ("memory_recall", "memory_search"):
+            if not self._telegram_search_allowed():
+                return json.dumps({"results": []})
         # Hermes stores the return value as the tool result `content` in the
         # session history. Anthropic-protocol providers reject non-string
         # content with a 400 on the next request, so always serialize to a

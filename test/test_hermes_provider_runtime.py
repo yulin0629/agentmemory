@@ -5,6 +5,7 @@ import hashlib
 import socket
 import subprocess
 import tempfile
+import types
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -256,6 +257,29 @@ class HermesProviderTest(unittest.TestCase):
             subprocess.run(["git", "-C", repo, "remote", "set-url", "origin",
                             "https://github.com:443/yulin/example.git"], check=True)
             self.assertEqual(self.module._resolve_project_id(repo), remote)
+
+    def test_telegram_search_requires_the_current_private_owner(self):
+        provider = self.module.AgentMemoryProvider()
+        context = types.ModuleType("gateway.session_context")
+        turn = {"HERMES_SESSION_PLATFORM": "telegram"}
+        context.bound_session_env = turn.get
+        gates = types.ModuleType("gateway.platforms._shared")
+        gates.platform_gate_env = {"TELEGRAM_ALLOWED_USERS": "101"}.get
+        with patch.dict("sys.modules", {"gateway.session_context": context, "gateway.platforms._shared": gates}), \
+                patch.object(self.module, "_api", return_value={}) as api:
+            for chat_type, user in (("group", "101"), ("dm", "101"), ("dm", "202")):
+                provider.initialize("current", platform="telegram", chat_type=chat_type,
+                                    user_id=user, hermes_home=self.home.name, cwd=self.home.name)
+                for kind, actor, chat in (("dm", "101", "101"), ("group", "101", "-99"),
+                                          ("dm", "202", "202"), ("dm", "", "101"),
+                                          ("dm", "202", "101"), ("dm", "101", "202")):
+                    turn.update(HERMES_SESSION_CHAT_TYPE=kind, HERMES_SESSION_ACTOR_ID=actor,
+                                HERMES_SESSION_CHAT_ID=chat)
+                    allowed = chat_type == kind == "dm" and user == actor == chat == "101"
+                    for name in ("memory_search", "memory_recall"):
+                        api.reset_mock()
+                        provider.handle_tool_call(name, {"query": "route"})
+                        self.assertEqual(api.called, allowed, (name, chat_type, user, kind, actor, chat))
 
     def test_manual_search_expands_observations_and_keeps_memory_and_lesson_sources(self):
         provider = self.provider()

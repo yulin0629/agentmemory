@@ -100,6 +100,8 @@ The plugin auto-detects the running server and hooks into the Hermes agent loop.
 
 Automatic recall requires the server's selective-context configuration and a Hermes host that passes the optional `previous`, `author_id`, `visibility`, and `verified_session_ids` prefetch keywords. Unknown or group visibility, missing DM author identity, empty selection, and selector errors produce no injection. Local CLI turns without an author use the initialized local principal. The host derives a bounded proof list from exact default-profile session metadata; the server checks stored source IDs and owner conflicts. This proof is sent only to the authenticated selective endpoint, never to the external judge. The provider preserves the deployed `recallHistory` request fields, 7-second provider budget, and origin-bound private selective credential. Old unlabelled mirrored memories are not deleted automatically. The provider records only its own mirror IDs and keeps user and memory targets separate.
 
+On Telegram, `memory_recall` and `memory_search` query the whole store. They require a direct message from the sole user in `TELEGRAM_ALLOWED_USERS`. The current sender, chat ID and original DM owner must match. Group chats, ambiguous identities and hosts without turn-local identity receive empty results.
+
 ### Environment variables
 
 | Variable | Default | Description |
