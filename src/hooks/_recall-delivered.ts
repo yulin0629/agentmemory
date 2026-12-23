@@ -12,7 +12,7 @@ type Row = Record<string, any>;
 /** The marker is what lets a later prompt see, in the transcript itself, that the note reached the model. */
 export function renderKnowledge(spans: Array<{ text: string; knowledgeId?: unknown }>): string {
   return `${HEADER}\n${spans.map(({ text, knowledgeId }) =>
-    `- ${text}${typeof knowledgeId === "string" && /^[^\]\s]{1,200}$/.test(knowledgeId) ? ` [memory: ${knowledgeId}]` : ""}`).join("\n")}`;
+    `- ${text.replaceAll("[memory: ", "[memory ")}${typeof knowledgeId === "string" && /^[^\]\s]{1,200}$/.test(knowledgeId) ? ` [memory: ${knowledgeId}]` : ""}`).join("\n")}`;
 }
 
 function collect(content: unknown, ids: Set<string>): void {

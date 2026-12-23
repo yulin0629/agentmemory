@@ -99,9 +99,16 @@ it.each(["semantic", "keyword"])("does not offer an already delivered lesson aga
   expect(seen).toEqual([]);
 });
 
-it("keeps history recall on keyword search", async () => {
+it.each([
+  ["history", { recallHistory: true, sessionId: "s1" }],
+  ["Hermes", { hermes: { sessionId: "s1", ownerId: "owner", visibility: "private" } }],
+])("keeps %s recall on keyword search", async (_name, input) => {
   const embedQuery = vi.fn(async (text: string) => vectorFor(text));
-  await recall(kvWith([FEEDER, KEYWORD]), new LessonSemanticIndex(provider({ embedQuery })))({ recallHistory: true, sessionId: "s1" });
+  const kv = kvWith([FEEDER, KEYWORD]);
+  const session = { id: "s1", agentId: "owner", startedAt: "2026-11-01T00:00:00.000Z" };
+  const get = async (scope: string, key: string) => scope === KV.sessions ? session : kv.get(scope, key);
+  await recall({ ...kv, get } as never, new LessonSemanticIndex(provider({ embedQuery })))(input);
+  expect(seen).toContain("lesson:lsn_keyword");
   expect(embedQuery).not.toHaveBeenCalled();
 });
 

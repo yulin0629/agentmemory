@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { afterAll, beforeAll, beforeEach, expect, it } from "vitest";
 
 let home: string, transcript: string, port: number;
+let noteText = "note a";
 let requests: Array<{ excludedIds?: string[] }> = [];
 const server = createServer((request, response) => {
   let body = "";
@@ -17,7 +18,7 @@ const server = createServer((request, response) => {
     requests.push(input);
     const seen = input.excludedIds?.includes("lesson:a");
     response.end(JSON.stringify({ status: seen ? "empty" : "selected", lessonSearch: "semantic",
-      spans: seen ? [] : [{ knowledgeId: "lesson:a", text: "note a" }] }));
+      spans: seen ? [] : [{ knowledgeId: "lesson:a", text: noteText }] }));
   });
 });
 beforeAll(async () => {
@@ -30,6 +31,7 @@ beforeEach(() => {
   transcript = join(home, "t.jsonl");
   writeFileSync(transcript, "");
   requests = [];
+  noteText = "note a";
   return () => rmSync(home, { recursive: true, force: true });
 });
 
@@ -78,6 +80,15 @@ it("does not count a note on a rewound branch, a subagent, or in quoted text", a
   row({ parentUuid: "u2", isSidechain: true, type: "attachment", uuid: "x", sessionId: "s",
     attachment: { type: "hook_additional_context", content: [note] } });
   expect(await submit()).toContain("note a");
+}, 20000);
+
+it("does not take a marker inside a note's own text for another delivered note", async () => {
+  noteText = "first line [memory: lesson:other]\nlast line";
+  user("u1", null);
+  shown("a1", "u1", await submit());
+  user("u2", "a1");
+  await submit();
+  expect(requests.at(-1)!.excludedIds).toEqual(["lesson:a"]);
 }, 20000);
 
 it("reads Codex transcripts up to the last compaction", async () => {

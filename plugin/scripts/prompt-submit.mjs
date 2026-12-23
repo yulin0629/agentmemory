@@ -207,7 +207,7 @@ const MAX_IDS = 100;
 const MAX_SCAN = 8 << 20;
 /** The marker is what lets a later prompt see, in the transcript itself, that the note reached the model. */
 function renderKnowledge(spans) {
-	return `${HEADER}\n${spans.map(({ text, knowledgeId }) => `- ${text}${typeof knowledgeId === "string" && /^[^\]\s]{1,200}$/.test(knowledgeId) ? ` [memory: ${knowledgeId}]` : ""}`).join("\n")}`;
+	return `${HEADER}\n${spans.map(({ text, knowledgeId }) => `- ${text.replaceAll("[memory: ", "[memory ")}${typeof knowledgeId === "string" && /^[^\]\s]{1,200}$/.test(knowledgeId) ? ` [memory: ${knowledgeId}]` : ""}`).join("\n")}`;
 }
 function collect(content, ids) {
 	for (const part of Array.isArray(content) ? content : [content]) {
