@@ -54,7 +54,7 @@ def haiku(system, prompt):
     args = [
         cli, "-p", "--setting-sources", "", "--settings", '{"disableAllHooks":true}',
         "--strict-mcp-config", "--tools", "", "--disable-slash-commands", "--no-session-persistence",
-        "--model", "claude-haiku-5-5", "--effort", "xhigh", "--system-prompt", system,
+        "--model", "haiku", "--effort", "xhigh", "--system-prompt", system,
     ]
     # exec keeps the worker deadline attached to the inference process.
     with tempfile.TemporaryFile() as payload:
