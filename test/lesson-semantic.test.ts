@@ -31,8 +31,10 @@ function provider(overrides: Partial<EmbeddingProvider> = {}): EmbeddingProvider
 }
 const PROMPT = "出門時誰來照顧貓";
 let seen: string[] = [];
+let judged = "";
 const judge: ContextJudge = async (_request, candidates) => {
   seen = candidates.map(c => c.id);
+  judged = JSON.stringify(candidates);
   return candidates.map(c => ({ knowledgeId: c.id, revision: c.revision, spanId: c.spans[0]!.id,
     useful: c.id === "lesson:lsn_feeder" ? 0.9 : 0.1, compatibility: "compatible" as const, addition: "adds" as const }));
 };
@@ -132,6 +134,10 @@ it.each([
   ["a long value with punctuation", "password=abcdefghijklmnopqrst!hunter2"],
   ["a bearer header value", "token: Bearer hunter2"],
   ["a private block after a key", "password=<private>one hunter2</private>"],
+  ["a value with non-ASCII characters", "password=密碼hunter2"],
+  ["an unclosed quote", `password="correct horse hunter2`],
+  ["adjacent assignments", `token=abc,password="correct horse hunter2"`],
+  ["a basic authorization header", "Authorization: Basic hunter2"],
   ["a private key after a key", "secret=-----BEGIN PRIVATE KEY-----\nhunter2\n-----END PRIVATE KEY-----"],
 ])("removes %s before anything reaches the embedding provider", async (_name, credential) => {
   const sent: string[] = [];
@@ -146,6 +152,17 @@ it.each([
   expect(sent).toHaveLength(2);
   expect(sent.join("\n")).not.toContain("hunter");
   expect(sent[1]).toMatch(/^ask .*\nturn /s);
+});
+
+it("redacts secrets stored in a lesson before the judge sees it", async () => {
+  const secret = "sk-proj-abcdefghijklmnopqrstuvwxyz";
+  const kv = kvWith([lesson("lsn_feeder", `Feeder 使用 ${secret} 登入`, 1)]);
+  const index = new LessonSemanticIndex(provider());
+  await index.sync(kv as never);
+  const result = await recall(kv, index)();
+  expect(result.spans).toHaveLength(1);
+  expect(judged).toContain("登入");
+  expect(judged + JSON.stringify(result)).not.toContain(secret);
 });
 
 it("does not send a lesson that was deleted while an earlier batch was running", async () => {

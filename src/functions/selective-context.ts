@@ -445,7 +445,7 @@ export function registerSelectiveContextFunctions(
       const sameProject = (l: Lesson) => l.project === parsed.data.project || l.project === parsed.data.projectId;
       const lessonRecordsForJudge: ContextKnowledge[] = [
         ...(semantic ? corpus : [...corpus.filter(sameProject), ...corpus.filter(l => !sameProject(l))]),
-      ].map(l => ({
+      ].map(l => ({ ...l, content: stripPrivateData(l.content) })).map(l => ({
         id: `lesson:${l.id}`, revision: fingerprintId("lesson", JSON.stringify([l.id, l.updatedAt])),
         lessonId: l.id, status: "active" as const,
         scope: { namespace },

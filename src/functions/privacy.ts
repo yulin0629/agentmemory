@@ -61,11 +61,12 @@ export function containsCredentials(text: string): boolean {
 }
 
 const CREDENTIAL_ASSIGNMENT_RE =
-  /(?:api[_-]?key|passwd|password|secret|token)["']?\s*[=:]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:Bearer\s+)?[!-~]+)/gi;
+  /(?:api[_-]?key|passwd|password|secret|token|authorization)["']?\s*[=:]\s*.*/gi;
 
 /**
- * Broader than stripPrivateData: also removes whole assigned values of any length. Blocks go first and
- * assignments before the prefix patterns, because a partial match would leave the rest of the value behind.
+ * For text that only needs to be ranked. Everything after a credential key goes, up to the end of the
+ * line: finding where a value ends failed on quotes, spaces, punctuation and adjacent assignments.
+ * Blocks go first, because an assignment match could remove just their opening line.
  */
 export function stripLikelyCredentials(input: string): string {
   const withoutBlocks = redactPrivateBlocks(input)

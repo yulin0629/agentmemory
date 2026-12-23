@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { afterAll, beforeAll, beforeEach, expect, it } from "vitest";
 
 let home: string, transcript: string, port: number;
-let noteText = "note a";
+let noteText = "note a", noteId = "lesson:a";
 let requests: Array<{ excludedIds?: string[] }> = [];
 const server = createServer((request, response) => {
   let body = "";
@@ -18,7 +18,7 @@ const server = createServer((request, response) => {
     requests.push(input);
     const seen = input.excludedIds?.includes("lesson:a");
     response.end(JSON.stringify({ status: seen ? "empty" : "selected", lessonSearch: "semantic",
-      spans: seen ? [] : [{ knowledgeId: "lesson:a", text: noteText }] }));
+      spans: seen ? [] : [{ knowledgeId: noteId, text: noteText }] }));
   });
 });
 beforeAll(async () => {
@@ -32,6 +32,7 @@ beforeEach(() => {
   writeFileSync(transcript, "");
   requests = [];
   noteText = "note a";
+  noteId = "lesson:a";
   return () => rmSync(home, { recursive: true, force: true });
 });
 
@@ -89,6 +90,18 @@ it("does not take a marker inside a note's own text for another delivered note",
   user("u2", "a1");
   await submit();
   expect(requests.at(-1)!.excludedIds).toEqual(["lesson:a"]);
+}, 20000);
+
+it("does not mark a catalog rule, whose other parts or later revisions were not shown", async () => {
+  noteId = "rule_1";
+  expect(await submit()).toBe("[Verified background relevant to this request]\n- note a");
+}, 20000);
+
+it("ignores a Codex transcript that belongs to another session", async () => {
+  row({ type: "session_meta", payload: { id: "other", base_instructions: { text: "x".repeat(3000) } } });
+  row({ type: "response_item", payload: { type: "message", role: "developer",
+    content: [{ type: "input_text", text: "[Verified background relevant to this request]\n- note a [memory: lesson:a]" }] } });
+  expect(await submit()).toContain("note a");
 }, 20000);
 
 it("reads Codex transcripts up to the last compaction", async () => {

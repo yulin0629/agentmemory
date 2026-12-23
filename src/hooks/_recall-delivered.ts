@@ -9,10 +9,14 @@ const MAX_SCAN = 8 << 20;
 
 type Row = Record<string, any>;
 
-/** The marker is what lets a later prompt see, in the transcript itself, that the note reached the model. */
+/**
+ * The marker is what lets a later prompt see, in the transcript itself, that the note reached the model.
+ * Only lessons get one: their id changes with their text, while a catalog rule can have more parts or a
+ * later revision under the same id.
+ */
 export function renderKnowledge(spans: Array<{ text: string; knowledgeId?: unknown }>): string {
   return `${HEADER}\n${spans.map(({ text, knowledgeId }) =>
-    `- ${text.replaceAll("[memory: ", "[memory ")}${typeof knowledgeId === "string" && /^[^\]\s]{1,200}$/.test(knowledgeId) ? ` [memory: ${knowledgeId}]` : ""}`).join("\n")}`;
+    `- ${text.replaceAll("[memory: ", "[memory ")}${typeof knowledgeId === "string" && /^lesson:[^\]\s]{1,190}$/.test(knowledgeId) ? ` [memory: ${knowledgeId}]` : ""}`).join("\n")}`;
 }
 
 function collect(content: unknown, ids: Set<string>): void {
@@ -74,9 +78,14 @@ export function visibleKnowledge(path: unknown, sessionId: string): string[] {
     if (!stat.isFile() || !stat.size) return [];
     const head = Buffer.alloc(Math.min(stat.size, 1024));
     readSync(fd, head, 0, head.length, 0);
+    const start = head.toString("utf8");
     const ids = new Set<string>();
-    if (/^\{[^\n]*?"type":\s*"session_meta"/.test(head.toString("utf8"))) fromCodex(rowsNewestFirst(fd, stat.size), ids);
-    else fromClaude(rowsNewestFirst(fd, stat.size), sessionId, ids);
+    if (/^\{[^\n]*?"type":\s*"session_meta"/.test(start)) {
+      // The first line can exceed this prefix, so the id is matched as text, not parsed.
+      const id = /"payload":\s*\{[^{}]*?"id":\s*"([^"]+)"/.exec(start)?.[1];
+      if (id !== sessionId) return [];
+      fromCodex(rowsNewestFirst(fd, stat.size), ids);
+    } else fromClaude(rowsNewestFirst(fd, stat.size), sessionId, ids);
     return [...ids].slice(0, MAX_IDS);
   } catch {
     return [];
