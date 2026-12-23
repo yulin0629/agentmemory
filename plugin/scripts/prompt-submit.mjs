@@ -199,6 +199,85 @@ function previousContext(path, sessionId, prompt) {
 		if (fd !== void 0) closeSync(fd);
 	}
 }
+//#endregion
+//#region src/hooks/_recall-delivered.ts
+const HEADER = "[Verified background relevant to this request]";
+const MARKER = / \[memory: ([^\]\s]{1,200})\]$/gm;
+const MAX_IDS = 100;
+const MAX_SCAN = 8 << 20;
+/**
+* The marker is what lets a later prompt see, in the transcript itself, that the note reached the model.
+* Only lessons get one: their id changes with their text, while a catalog rule can have more parts or a
+* later revision under the same id.
+*/
+function renderKnowledge(spans) {
+	return `${HEADER}\n${spans.map(({ text, knowledgeId }) => `- ${text.replaceAll("[memory: ", "[memory ")}${typeof knowledgeId === "string" && /^lesson:[^\]\s]{1,190}$/.test(knowledgeId) ? ` [memory: ${knowledgeId}]` : ""}`).join("\n")}`;
+}
+function collect(content, ids) {
+	for (const part of Array.isArray(content) ? content : [content]) {
+		const text = typeof part === "string" ? part : typeof part?.text === "string" ? part.text : "";
+		const start = text.indexOf(HEADER);
+		if (start >= 0) for (const match of text.slice(start).matchAll(MARKER)) ids.add(match[1]);
+	}
+}
+function* rowsNewestFirst(fd, size) {
+	const buffer = Buffer.alloc(Math.min(size, MAX_SCAN));
+	readSync(fd, buffer, 0, buffer.length, size - buffer.length);
+	let end = buffer.length;
+	while (end > 0) {
+		const newline = buffer.lastIndexOf(10, end - 1);
+		if (newline < 0 && buffer.length < size) return;
+		const line = buffer.toString("utf8", newline + 1, end).trim();
+		end = newline;
+		if (line) yield JSON.parse(line);
+	}
+}
+function fromClaude(rows, sessionId, ids) {
+	let expected;
+	for (const row of rows) {
+		if (typeof row.uuid !== "string" || row.isSidechain === true) continue;
+		if (expected !== void 0 && row.uuid !== expected) continue;
+		if (row.sessionId !== sessionId || row.subtype === "compact_boundary") return;
+		if (row.attachment?.type === "hook_additional_context") collect(row.attachment.content, ids);
+		if (typeof row.parentUuid !== "string") return;
+		expected = row.parentUuid;
+	}
+}
+function fromCodex(rows, ids) {
+	for (const row of rows) {
+		if (/compact|rolled_back/i.test(`${row.type} ${row.payload?.type}`)) return;
+		if (row.type === "response_item" && row.payload?.type === "message" && row.payload.role === "developer") collect(row.payload.content, ids);
+	}
+}
+/**
+* Knowledge the model can still see in this conversation. Only Claude Code and Codex transcripts are
+* understood; for any other harness, or anything unreadable, the answer is "nothing", so notes repeat.
+*
+* Claude Code writes a prompt after its hook runs, so the first prompt after a rewind is still judged
+* on the old branch and can miss a note once; the next prompt sees the new branch.
+*/
+function visibleKnowledge(path, sessionId) {
+	if (typeof path !== "string" || !path.endsWith(".jsonl") || sessionId === "unknown") return [];
+	let fd;
+	try {
+		fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+		const stat = fstatSync(fd);
+		if (!stat.isFile() || !stat.size) return [];
+		const head = Buffer.alloc(Math.min(stat.size, 1024));
+		readSync(fd, head, 0, head.length, 0);
+		const start = head.toString("utf8");
+		const ids = /* @__PURE__ */ new Set();
+		if (/^\{[^\n]*?"type":\s*"session_meta"/.test(start)) {
+			if (/"payload":\s*\{[^{}]*?"id":\s*"([^"]+)"/.exec(start)?.[1] !== sessionId) return [];
+			fromCodex(rowsNewestFirst(fd, stat.size), ids);
+		} else fromClaude(rowsNewestFirst(fd, stat.size), sessionId, ids);
+		return [...ids].slice(0, MAX_IDS);
+	} catch {
+		return [];
+	} finally {
+		if (fd !== void 0) closeSync(fd);
+	}
+}
 process.env["AGENTMEMORY_VERBOSE"] === "1" || process.env["AGENTMEMORY_VERBOSE"];
 //#endregion
 //#region src/state/explicit-memory.ts
@@ -377,7 +456,7 @@ function renderSelectedContext(result) {
 	const texts = response.spans.map((span) => span && typeof span === "object" ? span.text : null);
 	if (!texts.every((text) => typeof text === "string" && text.trim().length > 0)) return null;
 	if (texts.reduce((total, text) => total + text.length, 0) > 1200 || new Set(texts).size !== texts.length) return null;
-	return `[Verified background relevant to this request]\n${texts.map((text) => `- ${text}`).join("\n")}`;
+	return renderKnowledge(response.spans);
 }
 async function main() {
 	if (isDrainChild()) return runDrainChild();
@@ -436,6 +515,7 @@ async function main() {
 	if (SELECTIVE_CONTEXT_INJECT && prompt.trim() && process.env.AGENTMEMORY_PROMPT_CAPTURE_ONLY !== "1") {
 		const started = performance.now();
 		try {
+			const visible = visibleKnowledge(data.transcript_path, sessionId);
 			const response = await fetch(`${REST_URL$1}/agentmemory/selective-context`, {
 				method: "POST",
 				headers: authHeaders$1(),
@@ -443,9 +523,10 @@ async function main() {
 					prompt,
 					project,
 					projectId,
-					previous: previousContext(data.transcript_path, sessionId, prompt)
+					previous: previousContext(data.transcript_path, sessionId, prompt),
+					...visible.length ? { excludedIds: visible } : {}
 				}),
-				signal: AbortSignal.timeout(SELECTIVE_CONTEXT_TIMEOUT_MS)
+				signal: AbortSignal.timeout(Math.max(1, Math.round(SELECTIVE_CONTEXT_TIMEOUT_MS - (performance.now() - started))))
 			});
 			if (response.ok) {
 				const result = await response.json();
@@ -454,6 +535,8 @@ async function main() {
 					http_status: response.status,
 					api_ms: Math.round(performance.now() - started),
 					selected_spans: context ? result.spans.length : 0,
+					withheld: visible.length,
+					...["semantic", "keyword"].includes(result?.lessonSearch) ? { lesson_search: result.lessonSearch } : {},
 					...Number.isSafeInteger(result?.catalogRevision) ? { catalog_revision: result.catalogRevision } : {},
 					...Number.isSafeInteger(result?.candidates?.catalog) && Number.isSafeInteger(result?.candidates?.lessons) ? { candidates: result.candidates.catalog + result.candidates.lessons } : {}
 				});

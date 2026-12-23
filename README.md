@@ -69,7 +69,7 @@
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/tags/light/stat-tools.svg"><img src="assets/tags/stat-tools.svg" alt="54 MCP tools" height="38" /></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/tags/light/stat-hooks.svg"><img src="assets/tags/stat-hooks.svg" alt="12 auto hooks" height="38" /></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/tags/light/stat-deps.svg"><img src="assets/tags/stat-deps.svg" alt="0 external DBs" height="38" /></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/tags/light/stat-tests.svg"><img src="assets/tags/stat-tests.svg" alt="5,000+ tests passing" height="38" /></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/tags/light/stat-tests.svg"><img src="assets/tags/stat-tests.svg" alt="5,100+ tests passing" height="38" /></picture>
 </p>
 
 <p align="center">
@@ -1277,7 +1277,9 @@ The complete reference is [`.env.example`](.env.example), including provider cre
 
 ### Selective recall MVP
 
-This opt-in MVP uses one adoption catalog for explicitly confirmed knowledge. Each namespace permits 12 records (including candidates and superseded rules) and 256 change events. An explicit save matching an existing lesson in the same project links that lesson by ID; it does not create a second editable lesson. Linked lessons use the existing warm BM25 index, filtered to approved IDs before taking at most ten hits. Unlinked curated records remain readable. Status, source evidence, repository identity, ten-candidate and 6,000-character limits apply before one Jev request. No vector search is required. Ungoverned historical lessons can also enter the default judge candidate set; the judge still decides whether to select them.
+This opt-in MVP uses one adoption catalog for explicitly confirmed knowledge. Each namespace permits 12 records (including candidates and superseded rules) and 256 change events. An explicit save matching an existing lesson in the same project links that lesson by ID; it does not create a second editable lesson. Linked lessons use the existing warm BM25 index, filtered to approved IDs before taking at most ten hits. Unlinked curated records remain readable. Status, source evidence, repository identity, ten-candidate and 6,000-character limits apply before one Jev request. Ungoverned historical lessons can also enter the default judge candidate set; the judge still decides whether to select them. When an embedding provider is configured, those lessons are ranked by meaning. The redacted prompt and the tail of the last two turns are sent to that provider; lesson vectors are held in memory and rebuilt at startup. A cold index, an embedding slower than 700 ms, or a provider error falls back to keyword (BM25) ranking for that prompt. Three failures in a row pause embedding calls for 30 seconds. The response reports `lessonSearch: "semantic"` or `"keyword"`. Hermes and history recall keep keyword ranking.
+
+Each note ends with `[memory: <knowledge id>]`. Before the next request, the prompt hook reads the Claude Code or Codex transcript and sends the IDs the model can still see as `excludedIds`, so a note is not repeated until a compaction or rewind removes it. For other harnesses, or a transcript it cannot read, notes can repeat. The first prompt after a rewind can miss a note once, because Claude Code writes that prompt after the hook runs.
 
 The prompt client independently rejects malformed, duplicate, or oversized selections (more than two spans or 1,200 text characters), rather than injecting a partial response. Historical lesson saves deduplicate within the supplied project scope; matching legacy IDs are preserved only within that same scope. This does not establish repository identity or adoption evidence for historical lessons, and does not make them eligible for automatic injection.
 
@@ -1417,7 +1419,7 @@ curl -X POST http://localhost:3111/agentmemory/graph/compact -H "Authorization: 
 ```bash
 npm run dev               # Hot reload
 npm run build             # Production build
-npm test                  # 5,000+ tests
+npm test                  # 5,100+ tests
 npm run test:integration  # API tests (requires running services)
 ```
 

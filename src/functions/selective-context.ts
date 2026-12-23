@@ -10,7 +10,8 @@ import { explicitMemoryText, explicitReplacement, type CaptureJudge } from "../s
 import { safeAudit } from "./audit.js";
 import { knowledgeSchema } from "../state/context-knowledge-backup.js";
 import { findContextLesson, searchContextLessons, searchAllLessons } from "./lessons.js";
-import { stripPrivateData } from "./privacy.js";
+import { semanticQueryText, type LessonSemanticIndex } from "./lesson-semantic.js";
+import { containsCredentials, stripPrivateData } from "./privacy.js";
 import { getAgentId, isAgentScopeIsolated } from "../config.js";
 import { expandSessionFamily } from "./session-rollover.js";
 
@@ -47,10 +48,6 @@ function redactJudgeText(text: string): string {
     /-----BEGIN [^-]+ PRIVATE KEY-----[\s\S]*?-----END [^-]+ PRIVATE KEY-----/g,
     "[REDACTED_SECRET]",
   );
-}
-
-function containsCredentials(text: string): boolean {
-  return /-----BEGIN [A-Z ]*PRIVATE KEY-----|\bBearer\s+[A-Za-z0-9._~+/-]{12,}|\bsk-[A-Za-z0-9_-]{16,}|(?:api[_-]?key|password|secret|token)\s*[=:]\s*["']?[^\s"']{12,}/i.test(text);
 }
 
 async function historyCandidates(sdk: IIIClient, kv: StateKV, query: string, sessionId: string, ownerId: string | undefined,
@@ -142,7 +139,8 @@ const workerMetadata = { _caller_worker_id: z.string().optional() };
 
 export function registerSelectiveContextFunctions(
   sdk: IIIClient, kv: StateKV,
-  options: { namespace: string; judge: ContextJudge; captureJudge?: CaptureJudge; now?: () => string },
+  options: { namespace: string; judge: ContextJudge; captureJudge?: CaptureJudge; now?: () => string;
+    lessonSemantic?: LessonSemanticIndex },
 ): void {
   const namespace = id.parse(options.namespace);
   const key = fingerprintId("ctx", namespace);
@@ -425,10 +423,17 @@ export function registerSelectiveContextFunctions(
       }
       // Lessons the catalog already governs keep the catalog's scope; every
       // other lesson is a candidate regardless of project, and the judge
-      // decides relevance. Same-project lessons are ordered first so the
-      // candidate budget favours them.
+      // decides relevance. Keyword ranking puts same-project lessons first so
+      // the candidate budget favours them; semantic ranking keeps its own order.
       const governed = new Set(catalog.records.flatMap(r => r.lessonId ? [r.lessonId] : []));
-      const ungoverned = (await searchAllLessons(kv, `${parsed.data.prompt}\n${parsed.data.previous}`))
+      const withheld = new Set(parsed.data.excludedIds.flatMap(id =>
+        id.startsWith("lesson:") ? [id.slice("lesson:".length)] : []));
+      // Hermes and history recall mix several source pools; only the plain prompt path was measured with semantic ranking.
+      const semantic = hermes || parsed.data.recallHistory ? null
+        : await options.lessonSemantic?.search(kv, semanticQueryText(parsed.data.prompt, parsed.data.previous),
+          new Set([...withheld, ...governed])) ?? null;
+      const ungoverned = (semantic
+        ?? await searchAllLessons(kv, `${parsed.data.prompt}\n${parsed.data.previous}`, 10, withheld))
         .filter(l => !governed.has(l.id));
       const corpus = (hermes ? (await Promise.all(ungoverned.map(async lesson => {
         if (!currentSession?.startedAt || lesson.createdAt >= currentSession.startedAt
@@ -439,8 +444,8 @@ export function registerSelectiveContextFunctions(
           || !lesson.sourceIds?.some(id => excludedSessions.has(id) || excludedSourceIds.has(id)));
       const sameProject = (l: Lesson) => l.project === parsed.data.project || l.project === parsed.data.projectId;
       const lessonRecordsForJudge: ContextKnowledge[] = [
-        ...corpus.filter(sameProject), ...corpus.filter(l => !sameProject(l)),
-      ].map(l => ({
+        ...(semantic ? corpus : [...corpus.filter(sameProject), ...corpus.filter(l => !sameProject(l))]),
+      ].map(l => ({ ...l, content: stripPrivateData(l.content) })).map(l => ({
         id: `lesson:${l.id}`, revision: fingerprintId("lesson", JSON.stringify([l.id, l.updatedAt])),
         lessonId: l.id, status: "active" as const,
         scope: { namespace },
@@ -458,10 +463,16 @@ export function registerSelectiveContextFunctions(
         lessonRecordsForJudge,
         historical.candidates.filter(record => record.id.startsWith("memory:")),
         historical.candidates.filter(record => !record.id.startsWith("memory:"))];
+      const newestRecords = [...validRecords].sort((a, b) =>
+        Date.parse(b.evidence.adoptedAt) - Date.parse(a.evidence.adoptedAt));
       const candidates = hermes || parsed.data.recallHistory
         ? Array.from({ length: Math.max(...sourcePools.map(pool => pool.length)) }, (_, index) =>
           sourcePools.flatMap(pool => pool[index] ? [{ ...pool[index]!, scope: { namespace } }] : [])).flat()
-        : [...validRecords, ...lessonRecordsForJudge];
+        : semantic
+          // Order decides who fits the judge's budget, so neither source may push the other out.
+          ? Array.from({ length: Math.max(newestRecords.length, lessonRecordsForJudge.length) }, (_, index) =>
+            [newestRecords[index], lessonRecordsForJudge[index]].filter(record => record !== undefined)).flat()
+          : [...newestRecords, ...lessonRecordsForJudge];
       const eligibleCandidates = candidates.filter(record => !excludedSourceIds.has(record.evidence.eventId)
         && (!(hermes || parsed.data.recallHistory) || !containsCredentials(record.evidence.text)));
       const judgeCandidates = hermes || parsed.data.recallHistory ? eligibleCandidates.map(record => ({ ...record,
@@ -476,7 +487,7 @@ export function registerSelectiveContextFunctions(
       const judgeStarted = Date.now();
       const result = await selectContext(request, judgeCandidates, options.judge,
         hermes || parsed.data.recallHistory ? { timeoutMs: Math.max(1, deadline - Date.now()),
-          preserveCandidateOrder: true, sourceMetadata: true } : {});
+          preserveCandidateOrder: true, sourceMetadata: true } : { preserveCandidateOrder: semantic !== null });
       const candidateCounts = { catalog: validRecords.length, lessons: lessonRecordsForJudge.length,
         ...(hermes || parsed.data.recallHistory ? { historical: historical.candidates.length } : {}) };
       const latest = await read();
@@ -504,6 +515,7 @@ export function registerSelectiveContextFunctions(
         }
       }
       return { ...result, catalogRevision: catalog.revision, candidates: candidateCounts,
+        lessonSearch: semantic ? "semantic" : "keyword",
         ...(hermes || parsed.data.recallHistory ? { timings: {
           retrievalMs: judgeStarted - (deadline - 6500), judgeMs: Date.now() - judgeStarted,
           totalMs: 6500 - (deadline - Date.now()),

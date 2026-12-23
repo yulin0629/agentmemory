@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { resolveProject, resolveContextProjectId, hookCwd } from "./_project.js";
 import { previousContext } from "./_previous-context.js";
+import { renderKnowledge, visibleKnowledge } from "./_recall-delivered.js";
 import { isRememberRequest } from "../state/explicit-memory.js";
 import { selectiveSettings } from "./_selective-settings.js";
 import {
@@ -72,7 +73,7 @@ function renderSelectedContext(result: unknown): string | null {
   if (!texts.every((text): text is string => typeof text === "string" && text.trim().length > 0)) return null;
   if (texts.reduce((total, text) => total + text.length, 0) > 1200
     || new Set(texts).size !== texts.length) return null;
-  return `[Verified background relevant to this request]\n${texts.map(text => `- ${text}`).join("\n")}`;
+  return renderKnowledge(response.spans as Array<{ text: string; knowledgeId?: unknown }>);
 }
 
 async function main() {
@@ -146,12 +147,14 @@ async function main() {
   if (SELECTIVE_CONTEXT_INJECT && prompt.trim() && process.env.AGENTMEMORY_PROMPT_CAPTURE_ONLY !== "1") {
     const started = performance.now();
     try {
+      const visible = visibleKnowledge(data.transcript_path, sessionId);
       const response = await fetch(`${REST_URL}/agentmemory/selective-context`, {
         method: "POST",
         headers: authHeaders(),
         body: JSON.stringify({ prompt, project, projectId,
-          previous: previousContext(data.transcript_path, sessionId, prompt) }),
-        signal: AbortSignal.timeout(SELECTIVE_CONTEXT_TIMEOUT_MS),
+          previous: previousContext(data.transcript_path, sessionId, prompt),
+          ...(visible.length ? { excludedIds: visible } : {}) }),
+        signal: AbortSignal.timeout(Math.max(1, Math.round(SELECTIVE_CONTEXT_TIMEOUT_MS - (performance.now() - started)))),
       });
       if (response.ok) {
         const result = await response.json();
@@ -161,6 +164,8 @@ async function main() {
           http_status: response.status,
           api_ms: Math.round(performance.now() - started),
           selected_spans: context ? result.spans.length : 0,
+          withheld: visible.length,
+          ...(["semantic", "keyword"].includes(result?.lessonSearch) ? { lesson_search: result.lessonSearch } : {}),
           ...(Number.isSafeInteger(result?.catalogRevision) ? { catalog_revision: result.catalogRevision } : {}),
           ...(Number.isSafeInteger(result?.candidates?.catalog) && Number.isSafeInteger(result?.candidates?.lessons)
             ? { candidates: result.candidates.catalog + result.candidates.lessons } : {}),

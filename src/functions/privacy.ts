@@ -54,6 +54,26 @@ export function stripPrivateData(input: string): string {
   return stripSecrets(redactPrivateBlocks(input));
 }
 
+const LIKELY_CREDENTIAL_SOURCE = /-----BEGIN [A-Z ]*PRIVATE KEY-----|\bBearer\s+[A-Za-z0-9._~+/-]{12,}|\bsk-[A-Za-z0-9_-]{16,}|(?:api[_-]?key|password|secret|token)\s*[=:]\s*["']?[^\s"']{12,}/;
+
+export function containsCredentials(text: string): boolean {
+  return new RegExp(LIKELY_CREDENTIAL_SOURCE.source, "i").test(text);
+}
+
+const CREDENTIAL_ASSIGNMENT_RE =
+  /(?:api[_-]?key|passwd|password|secret|token|authorization)["']?\s*[=:]\s*.*/gi;
+
+/**
+ * For text that only needs to be ranked. Everything after a credential key goes, up to the end of the
+ * line: finding where a value ends failed on quotes, spaces, punctuation and adjacent assignments.
+ * Blocks go first, because an assignment match could remove just their opening line.
+ */
+export function stripLikelyCredentials(input: string): string {
+  const withoutBlocks = redactPrivateBlocks(input)
+    .replace(new RegExp(PRIVATE_KEY_BLOCK_RE.source, PRIVATE_KEY_BLOCK_RE.flags), "[REDACTED_SECRET]");
+  return stripSecrets(withoutBlocks.replace(CREDENTIAL_ASSIGNMENT_RE, "[REDACTED_SECRET]")).replace(new RegExp(LIKELY_CREDENTIAL_SOURCE.source, "gi"), "[REDACTED_SECRET]");
+}
+
 export function stripSecrets(input: string): string {
   let result = input.replace(new RegExp(PRIVATE_KEY_BLOCK_RE.source, PRIVATE_KEY_BLOCK_RE.flags), "[REDACTED_SECRET]");
   result = result.replace(new RegExp(URL_CREDENTIALS_RE.source, URL_CREDENTIALS_RE.flags), "$1[REDACTED_SECRET]@");
