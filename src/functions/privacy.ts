@@ -54,6 +54,17 @@ export function stripPrivateData(input: string): string {
   return stripSecrets(redactPrivateBlocks(input));
 }
 
+const LIKELY_CREDENTIAL_SOURCE = /-----BEGIN [A-Z ]*PRIVATE KEY-----|\bBearer\s+[A-Za-z0-9._~+/-]{12,}|\bsk-[A-Za-z0-9_-]{16,}|(?:api[_-]?key|password|secret|token)\s*[=:]\s*["']?[^\s"']{12,}/;
+
+export function containsCredentials(text: string): boolean {
+  return new RegExp(LIKELY_CREDENTIAL_SOURCE.source, "i").test(text);
+}
+
+/** Broader than stripPrivateData: also removes short values that only look like a credential. */
+export function stripLikelyCredentials(input: string): string {
+  return stripPrivateData(input).replace(new RegExp(LIKELY_CREDENTIAL_SOURCE.source, "gi"), "[REDACTED_SECRET]");
+}
+
 export function stripSecrets(input: string): string {
   let result = input.replace(new RegExp(PRIVATE_KEY_BLOCK_RE.source, PRIVATE_KEY_BLOCK_RE.flags), "[REDACTED_SECRET]");
   result = result.replace(new RegExp(URL_CREDENTIALS_RE.source, URL_CREDENTIALS_RE.flags), "$1[REDACTED_SECRET]@");

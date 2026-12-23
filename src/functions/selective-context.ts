@@ -11,7 +11,7 @@ import { safeAudit } from "./audit.js";
 import { knowledgeSchema } from "../state/context-knowledge-backup.js";
 import { findContextLesson, searchContextLessons, searchAllLessons } from "./lessons.js";
 import { semanticQueryText, type LessonSemanticIndex } from "./lesson-semantic.js";
-import { stripPrivateData } from "./privacy.js";
+import { containsCredentials, stripPrivateData } from "./privacy.js";
 import { getAgentId, isAgentScopeIsolated } from "../config.js";
 import { expandSessionFamily } from "./session-rollover.js";
 
@@ -48,10 +48,6 @@ function redactJudgeText(text: string): string {
     /-----BEGIN [^-]+ PRIVATE KEY-----[\s\S]*?-----END [^-]+ PRIVATE KEY-----/g,
     "[REDACTED_SECRET]",
   );
-}
-
-function containsCredentials(text: string): boolean {
-  return /-----BEGIN [A-Z ]*PRIVATE KEY-----|\bBearer\s+[A-Za-z0-9._~+/-]{12,}|\bsk-[A-Za-z0-9_-]{16,}|(?:api[_-]?key|password|secret|token)\s*[=:]\s*["']?[^\s"']{12,}/i.test(text);
 }
 
 async function historyCandidates(sdk: IIIClient, kv: StateKV, query: string, sessionId: string, ownerId: string | undefined,
@@ -467,11 +463,16 @@ export function registerSelectiveContextFunctions(
         lessonRecordsForJudge,
         historical.candidates.filter(record => record.id.startsWith("memory:")),
         historical.candidates.filter(record => !record.id.startsWith("memory:"))];
+      const newestRecords = [...validRecords].sort((a, b) =>
+        Date.parse(b.evidence.adoptedAt) - Date.parse(a.evidence.adoptedAt));
       const candidates = hermes || parsed.data.recallHistory
         ? Array.from({ length: Math.max(...sourcePools.map(pool => pool.length)) }, (_, index) =>
           sourcePools.flatMap(pool => pool[index] ? [{ ...pool[index]!, scope: { namespace } }] : [])).flat()
-        : [...validRecords.sort((a, b) => Date.parse(b.evidence.adoptedAt) - Date.parse(a.evidence.adoptedAt)),
-          ...lessonRecordsForJudge];
+        : semantic
+          // Order decides who fits the judge's budget, so neither source may push the other out.
+          ? Array.from({ length: Math.max(newestRecords.length, lessonRecordsForJudge.length) }, (_, index) =>
+            [newestRecords[index], lessonRecordsForJudge[index]].filter(record => record !== undefined)).flat()
+          : [...newestRecords, ...lessonRecordsForJudge];
       const eligibleCandidates = candidates.filter(record => !excludedSourceIds.has(record.evidence.eventId)
         && (!(hermes || parsed.data.recallHistory) || !containsCredentials(record.evidence.text)));
       const judgeCandidates = hermes || parsed.data.recallHistory ? eligibleCandidates.map(record => ({ ...record,

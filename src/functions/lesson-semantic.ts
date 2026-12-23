@@ -3,7 +3,7 @@ import type { EmbeddingProvider, Lesson } from "../types.js";
 import { embedQuery } from "../providers/embedding/query.js";
 import { logger } from "../logger.js";
 import { currentLesson, listIndexedLessons } from "./lessons.js";
-import { stripPrivateData } from "./privacy.js";
+import { stripLikelyCredentials } from "./privacy.js";
 
 // The judge may use 1500 ms of the hook's 2000 ms, so a slow embedding must give way early,
 // and repeated failures stop calling the provider for a while. One slow answer must not: with a
@@ -12,6 +12,8 @@ const DEADLINE_MS = 700;
 const COOLDOWN_MS = 30_000;
 const FAILURES_BEFORE_COOLDOWN = 3;
 const TEXT_LIMIT = 3000;
+// Cohere accepts at most 96 texts in one call, the lowest limit among the supported providers.
+const EMBED_BATCH = 96;
 // More unembedded lessons than this means a cold index: warm it in the background, do not hold up a prompt.
 const INLINE_EMBED_LIMIT = 20;
 
@@ -21,10 +23,10 @@ export function semanticQueryText(prompt: string, previous: string): string {
   try {
     const turns = JSON.parse(previous) as Array<{ text?: unknown }>;
     if (Array.isArray(turns)) {
-      recent = turns.slice(-2).map(turn => typeof turn?.text === "string" ? stripPrivateData(turn.text).slice(-300) : "").join("\n");
+      recent = turns.slice(-2).map(turn => typeof turn?.text === "string" ? stripLikelyCredentials(turn.text).slice(-300) : "").join("\n");
     }
   } catch { /* Other clients may send plain text or nothing. */ }
-  return `${stripPrivateData(prompt).slice(0, 2000)}\n${recent}`.slice(0, TEXT_LIMIT);
+  return `${stripLikelyCredentials(prompt).slice(0, 2000)}\n${recent}`.slice(0, TEXT_LIMIT);
 }
 
 function normalized(vector: Float32Array): Float32Array {
@@ -59,10 +61,10 @@ export class LessonSemanticIndex {
       const live = new Set(lessons.map(lesson => lesson.id));
       for (const id of this.vectors.keys()) if (!live.has(id)) this.vectors.delete(id);
       const stale = this.missing(lessons);
-      for (let start = 0; start < stale.length; start += 100) {
-        const batch = stale.slice(start, start + 100).map(({ id, content }) => ({ id, content }));
+      for (let start = 0; start < stale.length; start += EMBED_BATCH) {
+        const batch = stale.slice(start, start + EMBED_BATCH).map(({ id, content }) => ({ id, content }));
         const embedded = await this.provider.embedBatch(
-          batch.map(lesson => stripPrivateData(lesson.content).slice(0, TEXT_LIMIT)));
+          batch.map(lesson => stripLikelyCredentials(lesson.content).slice(0, TEXT_LIMIT)));
         if (embedded.length !== batch.length) throw new Error("Lesson embedding count mismatch");
         batch.forEach((lesson, i) =>
           this.vectors.set(lesson.id, { text: lesson.content, vector: normalized(embedded[i]!) }));

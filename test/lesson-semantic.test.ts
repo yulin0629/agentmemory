@@ -124,6 +124,47 @@ it("builds the query from the prompt and recent turns without secrets", () => {
   expect(cut).not.toContain("kkkk");
 });
 
+it("redacts short credentials before anything reaches the embedding provider", async () => {
+  const sent: string[] = [];
+  const embeddings = provider({
+    embedBatch: async texts => { sent.push(...texts); return texts.map(vectorFor); },
+    embedQuery: async text => { sent.push(text); return vectorFor(text); },
+  });
+  const index = new LessonSemanticIndex(embeddings);
+  const kv = kvWith([lesson("lsn_login", "Feeder password=abcdefghijklmnop", 1)]);
+  await index.sync(kv as never);
+  await index.search(kv as never, semanticQueryText("token: qrstuvwxyzabcdef",
+    JSON.stringify([{ text: "secret=ponmlkjihgfedcba" }])), new Set());
+  expect(sent).toHaveLength(2);
+  expect(sent.join("\n")).not.toMatch(/abcdefghijklmnop|qrstuvwxyzabcdef|ponmlkjihgfedcba/);
+});
+
+it("warms up within the smallest batch limit of the supported providers", async () => {
+  const embedBatch = vi.fn(async (texts: string[]) => {
+    if (texts.length > 96) throw new Error("Cohere accepts at most 96 texts");
+    return texts.map(vectorFor);
+  });
+  const kv = kvWith([FEEDER, ...Array.from({ length: 120 }, (_, i) => lesson(`lsn_${i}`, `garden ${i}`, 2))]);
+  const index = new LessonSemanticIndex(provider({ embedBatch }));
+  await index.sync(kv as never);
+  expect((await index.search(kv as never, PROMPT, new Set()))![0]!.id).toBe("lsn_feeder");
+});
+
+it("keeps the best semantic match in front of the judge when the catalog is full", async () => {
+  const kv = kvWith([FEEDER, KEYWORD]);
+  const records = Array.from({ length: 12 }, (_, i) => ({
+    id: `rule_${i}`, revision: "1", status: "active", scope: { namespace: "personal" },
+    evidence: { eventId: `evt_${i}`, text: `rule ${i}`, adoptedAt: "2026-10-01T00:00:00.000Z" },
+    spans: [{ id: "rule", text: `rule ${i}` }] }));
+  const get = async (scope: string, key: string) =>
+    scope === KV.contextKnowledge ? { revision: 1, records, events: {} } : kv.get(scope, key);
+  const index = new LessonSemanticIndex(provider());
+  await index.sync(kv as never);
+  await recall({ ...kv, get } as never, index)();
+  expect(seen).toContain("lesson:lsn_feeder");
+  expect(seen.filter(id => id.startsWith("rule_")).length).toBeGreaterThan(0);
+});
+
 it("stops calling a provider that keeps failing, but tolerates one slow answer", async () => {
   const embedQuery = vi.fn(() => new Promise<Float32Array>(() => {}));
   const run = recall(kvWith([FEEDER, KEYWORD]), new LessonSemanticIndex(provider({ embedQuery }), 50));
