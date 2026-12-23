@@ -57,12 +57,13 @@ export class LessonSemanticIndex {
 
   async sync(kv: StateKV): Promise<void> {
     this.syncing ??= (async () => {
-      const lessons = (await listIndexedLessons(kv)).filter(lesson => lesson.content.trim());
-      const live = new Set(lessons.map(lesson => lesson.id));
-      for (const id of this.vectors.keys()) if (!live.has(id)) this.vectors.delete(id);
-      const stale = this.missing(lessons);
-      for (let start = 0; start < stale.length; start += EMBED_BATCH) {
-        const batch = stale.slice(start, start + EMBED_BATCH).map(({ id, content }) => ({ id, content }));
+      // Read the lessons again for every batch, so a lesson deleted meanwhile is never sent.
+      for (;;) {
+        const lessons = (await listIndexedLessons(kv)).filter(lesson => lesson.content.trim());
+        const live = new Set(lessons.map(lesson => lesson.id));
+        for (const id of this.vectors.keys()) if (!live.has(id)) this.vectors.delete(id);
+        const batch = this.missing(lessons).slice(0, EMBED_BATCH).map(({ id, content }) => ({ id, content }));
+        if (!batch.length) return;
         const embedded = await this.provider.embedBatch(
           batch.map(lesson => stripLikelyCredentials(lesson.content).slice(0, TEXT_LIMIT)));
         if (embedded.length !== batch.length) throw new Error("Lesson embedding count mismatch");

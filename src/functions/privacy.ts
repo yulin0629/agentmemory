@@ -60,9 +60,17 @@ export function containsCredentials(text: string): boolean {
   return new RegExp(LIKELY_CREDENTIAL_SOURCE.source, "i").test(text);
 }
 
-/** Broader than stripPrivateData: also removes short values that only look like a credential. */
+const CREDENTIAL_ASSIGNMENT_RE =
+  /(?:api[_-]?key|passwd|password|secret|token)["']?\s*[=:]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:Bearer\s+)?[!-~]+)/gi;
+
+/**
+ * Broader than stripPrivateData: also removes whole assigned values of any length. Blocks go first and
+ * assignments before the prefix patterns, because a partial match would leave the rest of the value behind.
+ */
 export function stripLikelyCredentials(input: string): string {
-  return stripPrivateData(input).replace(new RegExp(LIKELY_CREDENTIAL_SOURCE.source, "gi"), "[REDACTED_SECRET]");
+  const withoutBlocks = redactPrivateBlocks(input)
+    .replace(new RegExp(PRIVATE_KEY_BLOCK_RE.source, PRIVATE_KEY_BLOCK_RE.flags), "[REDACTED_SECRET]");
+  return stripSecrets(withoutBlocks.replace(CREDENTIAL_ASSIGNMENT_RE, "[REDACTED_SECRET]")).replace(new RegExp(LIKELY_CREDENTIAL_SOURCE.source, "gi"), "[REDACTED_SECRET]");
 }
 
 export function stripSecrets(input: string): string {

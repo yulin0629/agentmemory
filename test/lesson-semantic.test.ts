@@ -124,19 +124,44 @@ it("builds the query from the prompt and recent turns without secrets", () => {
   expect(cut).not.toContain("kkkk");
 });
 
-it("redacts short credentials before anything reaches the embedding provider", async () => {
+it.each([
+  ["a short token", "token: hunterhunter2"],
+  ["a very short password", "password=hunter2"],
+  ["a JSON key", `{"password":"hunterhunter2"}`],
+  ["a passphrase with spaces", `password="correct horse hunter2 staple"`],
+  ["a long value with punctuation", "password=abcdefghijklmnopqrst!hunter2"],
+  ["a bearer header value", "token: Bearer hunter2"],
+  ["a private block after a key", "password=<private>one hunter2</private>"],
+  ["a private key after a key", "secret=-----BEGIN PRIVATE KEY-----\nhunter2\n-----END PRIVATE KEY-----"],
+])("removes %s before anything reaches the embedding provider", async (_name, credential) => {
   const sent: string[] = [];
   const embeddings = provider({
     embedBatch: async texts => { sent.push(...texts); return texts.map(vectorFor); },
     embedQuery: async text => { sent.push(text); return vectorFor(text); },
   });
   const index = new LessonSemanticIndex(embeddings);
-  const kv = kvWith([lesson("lsn_login", "Feeder password=abcdefghijklmnop", 1)]);
+  const kv = kvWith([lesson("lsn_login", `Feeder ${credential}`, 1)]);
   await index.sync(kv as never);
-  await index.search(kv as never, semanticQueryText("token: qrstuvwxyzabcdef",
-    JSON.stringify([{ text: "secret=ponmlkjihgfedcba" }])), new Set());
+  await index.search(kv as never, semanticQueryText(`ask ${credential}`, JSON.stringify([{ text: `turn ${credential}` }])), new Set());
   expect(sent).toHaveLength(2);
-  expect(sent.join("\n")).not.toMatch(/abcdefghijklmnop|qrstuvwxyzabcdef|ponmlkjihgfedcba/);
+  expect(sent.join("\n")).not.toContain("hunter");
+  expect(sent[1]).toMatch(/^ask .*\nturn /s);
+});
+
+it("does not send a lesson that was deleted while an earlier batch was running", async () => {
+  const lessons = Array.from({ length: 100 }, (_, i) => lesson(`lsn_${String(i).padStart(3, "0")}`, `garden ${i}`, 2));
+  const kv = kvWith(lessons);
+  const sent: string[] = [];
+  const index = new LessonSemanticIndex(provider({ embedBatch: async texts => {
+    sent.push(...texts);
+    if (sent.length === texts.length) {
+      for (const l of lessons) if (!sent.includes(l.content)) kv.store.delete(l.id);
+      resetLessonIndex();
+    }
+    return texts.map(vectorFor);
+  } }));
+  await index.sync(kv as never);
+  expect(sent).toHaveLength(96);
 });
 
 it("warms up within the smallest batch limit of the supported providers", async () => {
@@ -178,7 +203,7 @@ it("stops calling a provider that keeps failing, but tolerates one slow answer",
   expect(modes.filter(mode => mode === "semantic")).toHaveLength(4);
 });
 
-it("uses keywords for a lesson saved while an older sync was running", async () => {
+it("embeds a lesson saved while the warm-up was running before it ranks", async () => {
   const kv = kvWith([KEYWORD]);
   let release!: () => void;
   const gate = new Promise<void>(done => { release = done; });
@@ -192,8 +217,7 @@ it("uses keywords for a lesson saved while an older sync was running", async () 
   await new Promise(done => setTimeout(done, 20));
   release();
   await warming;
-  expect((await pending).lessonSearch).toBe("keyword");
-  expect((await recall(kv, index)()).lessonSearch).toBe("semantic");
+  expect(await pending).toMatchObject({ lessonSearch: "semantic", spans: [{ knowledgeId: "lesson:lsn_feeder" }] });
 });
 
 it("fills the candidate list past delivered lessons", async () => {
