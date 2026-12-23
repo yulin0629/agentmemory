@@ -74,17 +74,27 @@ export async function searchContextLessons(kv: StateKV, query: string, eligibleI
 // hands these to the judge as candidates; adoption through the catalog
 // is not required. Records whose KV copy drifted from the index are
 // dropped rather than served stale.
-export async function searchAllLessons(kv: StateKV, query: string, limit = 10): Promise<Lesson[]> {
+export async function searchAllLessons(kv: StateKV, query: string, limit = 10,
+  excluded: ReadonlySet<string> = new Set()): Promise<Lesson[]> {
   const index = await ensureLessonIndex(kv);
   const out: Lesson[] = [];
-  for (const hit of index.search(query, limit)) {
-    const indexed = lessonRecords.get(hit.obsId);
-    if (!indexed || indexed.deleted) continue;
-    const current = await kv.get<Lesson>(KV.lessons, hit.obsId);
-    if (!current || current.deleted || current.content !== indexed.content) continue;
-    out.push(current);
+  for (const hit of index.search(query, limit, "all", id => !excluded.has(id))) {
+    const current = await currentLesson(kv, hit.obsId);
+    if (current) out.push(current);
   }
   return out;
+}
+
+export async function listIndexedLessons(kv: StateKV): Promise<Lesson[]> {
+  await ensureLessonIndex(kv);
+  return [...lessonRecords.values()].filter(lesson => !lesson.deleted);
+}
+
+export async function currentLesson(kv: StateKV, id: string): Promise<Lesson | null> {
+  const indexed = lessonRecords.get(id);
+  if (!indexed || indexed.deleted) return null;
+  const current = await kv.get<Lesson>(KV.lessons, id);
+  return current && !current.deleted && current.content === indexed.content ? current : null;
 }
 
 function reinforceLesson(lesson: Lesson): void {

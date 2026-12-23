@@ -111,6 +111,7 @@ import { registerVerifyFunction } from "./functions/verify.js";
 import { registerCascadeFunction } from "./functions/cascade.js";
 import { registerLessonsFunctions } from "./functions/lessons.js";
 import { registerSelectiveContextFunctions } from "./functions/selective-context.js";
+import { LessonSemanticIndex } from "./functions/lesson-semantic.js";
 import { createFailoverCaptureJudge, createFailoverContextJudge } from "./state/judge-failover.js";
 import { registerObsidianExportFunction } from "./functions/obsidian-export.js";
 import { registerReflectFunctions } from "./functions/reflect.js";
@@ -415,7 +416,11 @@ async function main() {
   registerVerifyFunction(sdk, kv);
   registerLessonsFunctions(sdk, kv);
   if (selectiveContext.enabled && selectiveContext.namespace && selectiveContext.hasJudge) {
+    const lessonSemantic = embeddingProvider ? new LessonSemanticIndex(embeddingProvider) : undefined;
+    void lessonSemantic?.sync(kv).catch((error) => logger.warn("lesson embeddings not ready; the next prompt retries", {
+      error: error instanceof Error ? error.name : "unknown" }));
     registerSelectiveContextFunctions(sdk, kv, {
+      lessonSemantic,
       namespace: selectiveContext.namespace,
       judge: createFailoverContextJudge(selectiveContext),
       captureJudge: selectiveSecret ? createFailoverCaptureJudge(selectiveContext) : undefined,
